@@ -69,3 +69,19 @@ for v in (0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.8, 1.0):
 ```
 
 Add what you measure to this file.
+
+## UADx Oxide Tape Recorder
+
+- IPS: 0.0 = 7.5 IPS, 1.0 = 15 IPS.
+- Input and Output Level: 0.5 = 0 dB, about 48 dB per unit (0.5625 = +3 dB, 0.4375 = −3 dB, 0.6 = +4.8 dB).
+- No wow or flutter controls are exposed.
+
+## UADx LA-2A Tube Compressor
+
+- Peak Reduct and Gain show 0–100 but are not linear in raw value (raw 0.277 = 25, 0.322 = 30 on Gain).
+- Gain reduction can't be read through the API: compare the track's meter with the device off and on at the same song time. On a guitar take peaking about 0.71, Peak Reduct 0.45 with Gain 30 gave about 2 dB of levelling at level parity.
+
+## UADx Vibe Analog Machines
+
+- Exposes only Output Trim (0.5 = 0) and two generic parameters (Param 1 = 40, Param 2 = 0 by default); choose the machine in its own window.
+
