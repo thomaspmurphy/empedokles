@@ -1,11 +1,11 @@
 ---
 name: ableton-live
-description: Use when working on music in Ableton Live through the crableton MCP tools: writing or editing MIDI clips, arranging, mixing, choosing and dialling in instruments and effects, or drawing automation. Covers the conventions that are easy to get wrong, including beats-not-bars arithmetic, additive note writes, batching multi-step edits, and how automation actually works in Live.
+description: "Use when working on music in Ableton Live through the empedokles MCP tools: writing or editing MIDI clips, arranging, mixing, choosing and dialling in instruments and effects, or drawing automation. Covers the conventions that are easy to get wrong: times in beats, additive note writes, batching, and how automation works in Live."
 ---
 
 # Working in Ableton Live
 
-The crableton tools drive a live, open Live set that someone is listening to.
+The empedokles tools drive a live, open Live set that someone is listening to.
 Treat it as shared, mutable state: read before you write, make changes in whole
 musical units rather than a visible trickle, and never assume an index you have
 not checked this turn.
@@ -56,7 +56,7 @@ batch(steps: [
 Steps run in order and stop at the first failure unless `stop_on_error: false`.
 `create_locator`, `delete_locator`, `clear_locators`, `get_meters` and
 `probe_entry` cannot go in a batch, because they need more than one pass.
-Neither can the tools crableton answers itself: `lom_reference`,
+Neither can the tools empedokles answers itself: `lom_reference`,
 `device_reference` and the `analyze_*` family.
 
 ## Notes are read, modify, write
@@ -74,8 +74,8 @@ probability 0.8 with some velocity deviation beats a perfectly even one.
 
 ## Measure before you judge
 
-Three tools compute facts you cannot otherwise get, since you cannot hear the
-set. Use them instead of guessing, and quote what they say.
+You cannot hear the set, but you can measure it. Use these instead of guessing,
+and quote what they say.
 
 - `analyze_harmony` gives the estimated key with a confidence, the chord in
   each bar, and any notes outside the scale. Call it before writing a part that
@@ -85,12 +85,9 @@ set. Use them instead of guessing, and quote what they say.
   a set you did not write, and for checking a pass did what you intended.
 - `analyze_mix` reports each track's pitch range and centre, and which pairs
   compete for the same register.
-
-You cannot hear the set, but you can measure it:
-
 - `analyze_sample` gives a Simpler sample's pitch per window and the Transpose
   and Detune that tune it to the set's root or fifth. Reach for it first when a
-  kick or bass "sounds out of tune" or a low end beats.
+  sample sounds out of tune with the set.
 - `get_meters` (while playing) gives each track's average and peak level;
   `probe_entry(beat)` plays across a beat and names the tracks that enter,
   rise, dip (a fall of 20% or more below the track's own level for a beat or
@@ -112,10 +109,9 @@ displays it, and for quantized parameters the named settings in order. Use
 it. A raw `0.63` means nothing, whereas `"2.5 kHz"` and
 `value_items: ["LP", "HP", "BP", "Notch"]` tell you what you are setting.
 
-Envelopes take raw values, and some plugins (Valhalla, UADx) ignore or misread
-`display`: `references/parameter-mappings.md` has measured raw mappings for Live's
-mixer, stock devices, the Tropik plugins and several third-party plugins, and the
-method for measuring new ones.
+Envelopes take raw values, and some third-party plugins
+ignore or misread `display`. `references/parameter-mappings.md` has raw mappings for
+Live's mixer and stock devices, and the method for measuring others.
 
 Set parameters by `parameter_name` rather than index where you can; indices
 shift between device versions. Use `set_device_parameters` to dial in several at
@@ -151,7 +147,7 @@ set_clip_envelope(
 )
 ```
 
-Two things to know:
+Three things to know:
 
 - Values are in the parameter's own units, so read the range from
   `get_device_parameters` first. A value outside it is clamped, not rejected.
