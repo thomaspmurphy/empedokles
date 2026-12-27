@@ -77,7 +77,7 @@ fn guard_refusal(params: &Value, supported: bool) -> Option<String> {
     let arg = guard_carried(params)?;
     Some(format!(
         "the Remote Script running in Live does not check `{arg}`, so the call was not \
-         sent. Run `crableton install` and restart Ableton Live to update it, or retry \
+         sent. Run `empedokles install` and restart Ableton Live to update it, or retry \
          without the guard."
     ))
 }
@@ -153,7 +153,7 @@ impl AbletonServer {
                 .ok_or_else(|| format!("step {i}: unknown tool `{name}`"))?;
             if is_local(tool.command) || is_analysis(tool.command) {
                 return Err(format!(
-                    "step {i}: `{name}` is answered by crableton rather than Live, so it \
+                    "step {i}: `{name}` is answered by empedokles rather than Live, so it \
                      cannot run inside a batch"
                 ));
             }
@@ -253,7 +253,7 @@ impl AbletonServer {
                 if !self.live.has_capability("get_simpler_sample").await {
                     return Err(Error::Live(
                         "the Remote Script running in Live cannot report a Simpler's sample. \
-                         Run `crableton install` and reload the Remote Script."
+                         Run `empedokles install` and reload the Remote Script."
                             .to_string(),
                     ));
                 }
@@ -354,7 +354,7 @@ impl AbletonServer {
         if !self.live.has_capability(tool.command).await {
             return tool_error(Error::Live(format!(
                 "the Remote Script running in Live does not support `{}`. \
-                 Run `crableton install` and restart Ableton Live to update it.",
+                 Run `empedokles install` and restart Ableton Live to update it.",
                 tool.command
             )));
         }
@@ -375,7 +375,7 @@ impl AbletonServer {
                 Ok(false) => {
                     return tool_error(Error::Live(format!(
                         "the Remote Script running in Live does not understand `{arg}`. Run \
-                         `crableton install` and reload the Remote Script, or pass a raw value."
+                         `empedokles install` and reload the Remote Script, or pass a raw value."
                     )));
                 }
                 Err(e) => return tool_error(e),
@@ -383,10 +383,30 @@ impl AbletonServer {
         }
 
         match self.live.send(tool.command, params).await {
-            Ok(result) => CallToolResult::success(vec![ContentBlock::text(render(&result))]),
+            Ok(result) => {
+                let mut reply = CallToolResult::success(vec![ContentBlock::text(render(&result))]);
+                if has_failures(&result) {
+                    reply.is_error = Some(true);
+                }
+                reply
+            }
             Err(e) => tool_error(e),
         }
     }
+}
+
+/// Whether a reply reports entries or batch steps that did not work: a
+/// `failed` count or list, at the top or in any step's own result.
+fn has_failures(result: &Value) -> bool {
+    let here = match result.get("failed") {
+        Some(Value::Number(n)) => n.as_u64() != Some(0),
+        Some(Value::Array(entries)) => !entries.is_empty(),
+        _ => false,
+    };
+    here || result
+        .get("results")
+        .and_then(Value::as_array)
+        .is_some_and(|steps| steps.iter().filter_map(|s| s.get("result")).any(has_failures))
 }
 
 fn expand_home(path: &str) -> String {
@@ -441,8 +461,8 @@ impl ServerHandler for AbletonServer {
     fn get_info(&self) -> InitializeResult {
         InitializeResult::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(
-                Implementation::new("crableton", env!("CARGO_PKG_VERSION"))
-                    .with_title("Crableton, Ableton Live"),
+                Implementation::new("empedokles", env!("CARGO_PKG_VERSION"))
+                    .with_title("Empedokles for Ableton Live"),
             )
             .with_instructions(INSTRUCTIONS)
     }
@@ -513,6 +533,18 @@ mod tests {
     }
 
     #[test]
+    fn partial_failures_are_flagged_as_errors() {
+        assert!(has_failures(&json!({ "applied": [], "failed": [{ "at": 0 }] })));
+        assert!(has_failures(&json!({ "ran": 1, "failed": 1, "results": [] })));
+        assert!(has_failures(&json!({
+            "failed": 0,
+            "results": [{ "result": { "applied": [], "failed": [{ "at": 0 }] } }],
+        })));
+        assert!(!has_failures(&json!({ "failed": 0, "results": [{ "result": { "failed": [] } }] })));
+        assert!(!has_failures(&json!({ "tempo": 120 })));
+    }
+
+    #[test]
     fn batch_rejects_bad_steps() {
         let server = server();
         for bad in [
@@ -539,7 +571,7 @@ mod tests {
         ] });
         for guarded in [&single, &target, &batch] {
             let reason = guard_refusal(guarded, false).expect("should refuse");
-            assert!(reason.contains("crableton install"), "{reason}");
+            assert!(reason.contains("empedokles install"), "{reason}");
             assert_eq!(guard_refusal(guarded, true), None);
         }
         assert!(guard_refusal(&target, false).unwrap().contains("expect_target_track_name"));

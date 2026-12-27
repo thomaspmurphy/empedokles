@@ -9,10 +9,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-/// Live names a Control Surface after its folder. Deliberately not
-/// "AbletonMCP": the upstream project installs under that name, and this script
-/// is designed to sit alongside it rather than replace it.
-pub const SCRIPT_FOLDER: &str = "Crableton";
+/// Live names a Control Surface after its folder.
+pub const SCRIPT_FOLDER: &str = "Empedokles";
 
 /// Where the script was written, and whether it replaced something.
 pub struct Installed {
@@ -203,7 +201,7 @@ mod tests {
 
     #[test]
     fn parses_a_relocated_user_library_from_library_cfg() {
-        let dir = std::env::temp_dir().join("crableton-install-test");
+        let dir = std::env::temp_dir().join("empedokles-install-test");
         std::fs::create_dir_all(&dir).unwrap();
         let cfg = dir.join("Library.cfg");
         std::fs::write(

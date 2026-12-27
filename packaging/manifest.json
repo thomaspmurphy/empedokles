@@ -1,0 +1,48 @@
+{
+  "manifest_version": "0.3",
+  "name": "empedokles",
+  "display_name": "Empedokles for Ableton Live",
+  "version": "0.1.0",
+  "description": "Read and edit a running Ableton Live set: tracks, clips, notes, devices, automation, arrangement.",
+  "long_description": "Needs the Empedokles control surface installed in Live. Download Empedokles-remote-script.zip from the same release and follow the README.",
+  "author": {
+    "name": "Thomas Murphy"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/thomaspmurphy/empedokles"
+  },
+  "documentation": "https://github.com/thomaspmurphy/empedokles#readme",
+  "support": "https://github.com/thomaspmurphy/empedokles/issues",
+  "license": "MIT",
+  "keywords": [
+    "ableton",
+    "live",
+    "music",
+    "midi",
+    "daw"
+  ],
+  "tools_generated": true,
+  "compatibility": {
+    "platforms": [
+      "darwin",
+      "win32"
+    ]
+  },
+  "server": {
+    "type": "binary",
+    "entry_point": "server/empedokles",
+    "mcp_config": {
+      "command": "${__dirname}/server/empedokles",
+      "args": [
+        "serve"
+      ],
+      "env": {},
+      "platform_overrides": {
+        "win32": {
+          "command": "${__dirname}/server/empedokles.exe"
+        }
+      }
+    }
+  }
+}

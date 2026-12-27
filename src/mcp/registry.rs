@@ -111,7 +111,7 @@ impl ArgDef {
                     "type": "object",
                     "required": ["tool"],
                     "properties": {
-                        "tool": { "type": "string", "description": "Name of any other crableton tool." },
+                        "tool": { "type": "string", "description": "Name of any other empedokles tool." },
                         "arguments": { "type": "object", "description": "That tool's arguments." }
                     }
                 }
@@ -136,7 +136,7 @@ pub struct ToolDef {
     /// The Remote Script command this forwards to.
     pub command: &'static str,
     pub description: String,
-    /// Which toolset this belongs to, for `CRABLETON_TOOLSETS` filtering.
+    /// Which toolset this belongs to, for `EMPEDOKLES_TOOLSETS` filtering.
     /// Assigned when the registry is assembled.
     pub group: &'static str,
     pub args: Vec<ArgDef>,

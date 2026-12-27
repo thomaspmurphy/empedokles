@@ -43,10 +43,12 @@ impl Response {
 pub fn timeout_for(command: &str, default: Duration) -> Duration {
     let secs = match command {
         // Decodes and imports an audio file on the main thread.
-        "create_audio_clip" => 90,
+        "create_audio_clip" | "create_arrangement_audio_clip" => 90,
         // Walks Live's whole browser tree; seconds on a large library.
         "get_browser_tree" | "search_browser" => 60,
-        "get_browser_items_at_path" | "load_browser_item" | "load_instrument_or_effect" => 30,
+        "get_browser_items_at_path" | "load_browser_item" => 30,
+        // Two loads and a listing.
+        "load_drum_kit" => 60,
         // Serialises every track, clip and parameter in the set.
         "get_session_snapshot" => 45,
         // A batch is N commands in one main-thread pass.
@@ -58,6 +60,13 @@ pub fn timeout_for(command: &str, default: Duration) -> Duration {
         _ => return default,
     };
     Duration::from_secs(secs).max(default)
+}
+
+/// Commands that change nothing in Live, and so are safe to send twice.
+pub fn is_read_only(command: &str) -> bool {
+    ["get_", "search_", "describe_"]
+        .iter()
+        .any(|prefix| command.starts_with(prefix))
 }
 
 /// Read-only listings worth caching between calls.

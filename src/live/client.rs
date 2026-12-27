@@ -4,22 +4,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, RwLock, Semaphore};
 
-use super::protocol::{Command, Response, is_cacheable, timeout_for};
+use super::protocol::{Command, Response, is_cacheable, is_read_only, timeout_for};
 use crate::config::Config;
-use crate::error::{Error, Result};
+use crate::error::{Applied, Error, Result};
 
-/// One socket to the Remote Script, plus whatever bytes we have read past the
-/// end of the last response.
+/// One socket to the Remote Script.
 struct Conn {
-    stream: TcpStream,
-    buf: Vec<u8>,
-    /// Fresh connections have never carried a command, so a failure on one is a
-    /// real problem rather than a stale-socket hiccup worth retrying.
-    fresh: bool,
+    stream: BufReader<TcpStream>,
 }
 
 impl Conn {
@@ -38,92 +33,52 @@ impl Conn {
         // Commands are small and latency matters far more than packet count.
         let _ = stream.set_nodelay(true);
         Ok(Self {
-            stream,
-            buf: Vec::with_capacity(16 * 1024),
-            fresh: true,
+            stream: BufReader::with_capacity(256 * 1024, stream),
         })
     }
 
-    async fn roundtrip(&mut self, command: &str, id: u64, params: &Value) -> Result<Value> {
-        let payload = serde_json::to_vec(&Command {
+    /// Whether an idle socket can still carry a command. An idle connection
+    /// has nothing to read, so data or end-of-file both mean it is finished.
+    fn is_usable(&self) -> bool {
+        self.stream.buffer().is_empty()
+            && matches!(
+                self.stream.get_ref().try_read(&mut [0u8; 1]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+            )
+    }
+
+    /// Send one newline-terminated command. The script only runs complete
+    /// lines, so a failure here means the command was not applied.
+    async fn send(&mut self, command: &str, id: u64, params: &Value) -> Result<()> {
+        let mut line = serde_json::to_vec(&Command {
             kind: command,
             params,
             id,
         })
         .map_err(|e| Error::Protocol(format!("could not encode `{command}`: {e}")))?;
-
-        // The trailing newline lets the bundled script frame on lines; the
-        // upstream script parses the whole buffer as JSON and tolerates it as
-        // trailing whitespace, so this stays compatible either way.
-        self.stream.write_all(&payload).await?;
-        self.stream.write_all(b"\n").await?;
-        self.stream.flush().await?;
-        self.fresh = false;
-
-        loop {
-            let response = self.read_response().await?;
-            // A reply to a request we already gave up on (timeout) can still be
-            // sitting in the socket. Skip it rather than mis-attributing it.
-            if let Some(got) = response.id
-                && got != id
-            {
-                tracing::debug!(expected = id, got, "discarding stale response");
-                continue;
-            }
-            if response.is_error() {
-                return Err(Error::Live(response.error_message()));
-            }
-            return Ok(response.result);
-        }
+        line.push(b'\n');
+        Ok(self.stream.get_mut().write_all(&line).await?)
     }
 
-    /// Pull one JSON value off the wire.
-    ///
-    /// Deliberately framing-agnostic: it parses the longest valid JSON prefix of
-    /// the buffer, which works for the bundled script's newline-delimited
-    /// replies and for the upstream script's bare concatenated objects alike.
-    async fn read_response(&mut self) -> Result<Response> {
-        let mut chunk = [0u8; 16 * 1024];
-        loop {
-            if !self.buf.is_empty() {
-                // Scoped so the borrow of `buf` ends before we drain it.
-                let parsed = {
-                    let mut stream =
-                        serde_json::Deserializer::from_slice(&self.buf).into_iter::<Response>();
-                    match stream.next() {
-                        Some(Ok(response)) => Some(Ok((response, stream.byte_offset()))),
-                        // Truncated value: keep reading.
-                        Some(Err(e)) if e.is_eof() => None,
-                        Some(Err(e)) => Some(Err(e)),
-                        None => None,
-                    }
-                };
-
-                match parsed {
-                    Some(Ok((response, consumed))) => {
-                        self.buf.drain(..consumed);
-                        return Ok(response);
-                    }
-                    Some(Err(e)) => {
-                        let preview: String = String::from_utf8_lossy(&self.buf)
-                            .chars()
-                            .take(200)
-                            .collect();
-                        self.buf.clear();
-                        return Err(Error::Protocol(format!("{e} (near: {preview})")));
-                    }
-                    None => {}
-                }
-            }
-
-            let n = self.stream.read(&mut chunk).await?;
-            if n == 0 {
-                return Err(Error::Disconnected(
-                    "the Remote Script closed the connection".to_string(),
-                ));
-            }
-            self.buf.extend_from_slice(&chunk[..n]);
+    async fn receive(&mut self, id: u64) -> Result<Value> {
+        let mut line = Vec::new();
+        self.stream.read_until(b'\n', &mut line).await?;
+        if line.last() != Some(&b'\n') {
+            return Err(Error::Disconnected(
+                "the Remote Script closed the connection".to_string(),
+            ));
         }
+        let response: Response = serde_json::from_slice(&line).map_err(|e| {
+            let preview: String = String::from_utf8_lossy(&line).chars().take(200).collect();
+            Error::Protocol(format!("{e} (near: {preview})"))
+        })?;
+        if response.id.is_some_and(|got| got != id) {
+            return Err(Error::Protocol("the reply belongs to another command".to_string()));
+        }
+        if response.is_error() {
+            return Err(Error::Live(response.error_message()));
+        }
+        Ok(response.result)
     }
 }
 
@@ -134,10 +89,9 @@ struct CacheEntry {
 
 /// Pooled, async client for the Ableton Live Remote Script.
 ///
-/// The Remote Script serves each connection from its own thread but touches
-/// Live's API on the main thread, so several sockets buy real parallelism for
-/// read-only commands (browser scans, snapshots) while keeping mutations
-/// ordered per connection.
+/// The Remote Script serves every connection from Live's display tick and
+/// answers one command at a time on each, so several sockets let quick commands
+/// through while a long one (metering, a probe) is still running.
 pub struct LiveClient {
     cfg: Config,
     idle: Mutex<Vec<Conn>>,
@@ -190,46 +144,60 @@ impl LiveClient {
 
         let timeout = timeout_for(command, self.cfg.timeout);
 
-        // One retry, and only when a *reused* socket failed at the connection
-        // level: that is the stale-socket case. A fresh socket failing the same
-        // way means Live is genuinely unreachable.
-        for attempt in 0..2 {
+        // A failed send was never applied, so any command may try again. Once a
+        // command is sent it may have been applied, so only reads are repeated.
+        let mut retried = false;
+        loop {
             let mut conn = self.take_conn().await?;
-            let was_fresh = conn.fresh;
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
 
-            match tokio::time::timeout(timeout, conn.roundtrip(command, id, params)).await {
-                Ok(Ok(value)) => {
+            let mut sent = false;
+            let exchange = async {
+                conn.send(command, id, params).await?;
+                sent = true;
+                conn.receive(id).await
+            };
+            // Dropping the connection on a timeout also tells the script to
+            // discard the command if it has not started.
+            let Ok(outcome) = tokio::time::timeout(timeout, exchange).await else {
+                return Err(Error::Timeout {
+                    command: command.to_string(),
+                    timeout,
+                    applied: Applied::after_sending(command),
+                });
+            };
+            match outcome {
+                Ok(value) => {
                     self.put_conn(conn).await;
                     return Ok(value);
                 }
-                Ok(Err(e)) => {
-                    if !e.is_connection_level() {
-                        // Live answered, it just said no. Socket is still good.
-                        self.put_conn(conn).await;
-                        return Err(e);
-                    }
-                    if was_fresh || attempt == 1 {
-                        return Err(e);
-                    }
-                    tracing::debug!(command, error = %e, "retrying on a fresh connection");
+                Err(e @ Error::Live(_)) => {
+                    self.put_conn(conn).await;
+                    return Err(e);
                 }
-                Err(_) => {
-                    // The reply may still be in flight; this socket is poisoned.
-                    return Err(Error::Timeout {
+                Err(e) if e.is_connection_level() && !retried && (!sent || is_read_only(command)) => {
+                    tracing::debug!(command, error = %e, "retrying on a fresh connection");
+                    retried = true;
+                }
+                Err(e) if sent && !is_read_only(command) => {
+                    return Err(Error::Unconfirmed {
                         command: command.to_string(),
-                        timeout,
+                        reason: e.to_string(),
                     });
                 }
+                Err(e) => return Err(e),
             }
         }
-        unreachable!("retry loop always returns")
     }
 
     async fn take_conn(&self) -> Result<Conn> {
-        if let Some(conn) = self.idle.lock().await.pop() {
-            return Ok(conn);
+        let mut idle = self.idle.lock().await;
+        while let Some(conn) = idle.pop() {
+            if conn.is_usable() {
+                return Ok(conn);
+            }
         }
+        drop(idle);
         Conn::connect(&self.cfg).await
     }
 

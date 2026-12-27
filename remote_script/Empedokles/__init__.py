@@ -1,49 +1,46 @@
-# Crableton, the Live-side half of the crableton MCP server.
-#
-# Ableton Live only loads Python control surfaces, so this script runs inside
-# Live, exposes its object model over a TCP socket, and is driven by the
-# crableton MCP server.
-#
-# Two rules shape everything here:
-#
-#   1. Live's API may only be touched from its main thread. Socket work happens
-#      on client threads, so anything that reads or writes the model is handed
-#      to the main thread via schedule_message and answered through a queue.
-#   2. Some of Live's writes do not take effect within the tick that made them
-#      (moving the playhead, most notably). Handlers that depend on a previous
-#      write landing must defer to a later tick rather than assume.
-#
-# Install with `crableton install`, then pick "Crableton" as a Control Surface
-# in Live's settings.
+"""Empedokles, the half of the empedokles MCP server that runs inside Live.
 
-from __future__ import absolute_import, print_function, unicode_literals
+Live only loads Python control surfaces, so this one serves Live's object model
+over a local TCP socket. `empedokles install` puts it in the User Library.
+
+Two rules shape everything here:
+
+1. Everything runs on Live's main thread, inside its display tick, about every
+   100 ms. Live holds Python's GIL between ticks, so a socket thread would wait
+   for a tick at every step; polling the sockets from the tick is about six
+   times faster and keeps all Live API access on the thread it needs.
+2. Some writes do not take effect within the tick that made them (moving the
+   playhead, most notably). Handlers that depend on an earlier write landing
+   must defer to a later tick.
+"""
 
 import json
 import math
 import re
 import socket
-import threading
 import time
 import traceback
 
 from _Framework.ControlSurface import ControlSurface
 
-try:
-    import Queue as queue  # Python 2
-except ImportError:
-    import queue  # Python 3
-
-# 9878, not 9877: the upstream ableton-mcp script uses 9877, and both can be
-# selected as Control Surfaces at the same time. Different ports is all it takes
-# for them to coexist.
+# ableton-mcp listens on 9877; a different port lets both run side by side.
 DEFAULT_PORT = 9878
 HOST = "127.0.0.1"
 
-SCRIPT_VERSION = "2.6.0"
+SCRIPT_VERSION = "2.7.0"
 PROTOCOL_VERSION = 2
 
 # Sentinel returned by handlers that will answer on a later tick.
 DEFERRED = object()
+
+# Main-thread time after which a tick starts no further commands.
+TICK_BUDGET_SECONDS = 0.05
+
+# Kernel buffer per connection: whatever does not fit waits for the next tick.
+SOCKET_BUFFER_BYTES = 4 * 1024 * 1024
+
+# Commands that change nothing; empedokles relies on the same prefixes to retry.
+READ_PREFIXES = ("get_", "search_", "describe_")
 
 # How many main-thread ticks a deferred handler may wait before giving up.
 MAX_DEFER_TICKS = 40
@@ -213,202 +210,343 @@ ENTRY_PERSIST_BEATS = 1.0
 ENTRY_DIP_BEATS = 1.0
 # A dip is a fall of this fraction below the track's usual per-beat minimum. Live's
 # meters fall so slowly that 2-3 beat volume dropouts only took a ~0.8 track to
-# 0.40 and 0.61 (issue #3), never near silence; 0.35 would miss the second.
+# 0.40 and 0.61, never near silence; 0.35 would miss the second.
 ENTRY_DIP_DEPTH = 0.2
 # The meters lag, so a dip may show up to this many beats either side of the beat.
 ENTRY_LAG_BEATS = 2.0
 # Roughly how long Live's output meters take to fall from ~0.8 to ~0.1 after a
-# sound stops: issue #3's dropout traces fell about 0.3 per second.
+# sound stops: measured dropouts fell about 0.3 per second.
 METER_DECAY_SECONDS = 2.0
 
 
+def _encode(reply):
+    """One reply line. The command has already run, so this must not fail."""
+    try:
+        text = json.dumps(reply, allow_nan=False, default=str)
+    except ValueError:
+        text = json.dumps(_finite(reply), default=str)
+    return text.encode("utf-8") + b"\n"
+
+
+def _finite(value):
+    """Replace NaN and the infinities, which JSON cannot carry, with None."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return dict((k, _finite(v)) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return [_finite(v) for v in value]
+    return value
+
+
+class Connection(object):
+    """One client socket: a JSON command per line in, a JSON reply per line out."""
+
+    def __init__(self, sock):
+        sock.setblocking(False)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        for option in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, option, SOCKET_BUFFER_BYTES)
+            except OSError:
+                pass  # the system default is only slower
+        self.sock = sock
+        self.inbox = bytearray()
+        self.outbox = bytearray()
+        self.busy = False
+        self.open = True
+
+    def receive(self):
+        """Take in whatever has arrived.
+
+        A client that gave up on a command closes its socket, so commands that
+        have not started by then are discarded with the connection.
+        """
+        try:
+            while True:
+                data = self.sock.recv(1 << 20)
+                if not data:
+                    self.close()
+                    return
+                self.inbox += data
+        except (BlockingIOError, InterruptedError):
+            pass
+        except OSError:
+            self.close()
+
+    def peek_line(self):
+        end = self.inbox.find(b"\n")
+        return None if end < 0 else bytes(self.inbox[:end])
+
+    def drop_line(self, line):
+        del self.inbox[:len(line) + 1]
+
+    def send(self, reply):
+        self.outbox += _encode(reply)
+
+    def flush(self):
+        try:
+            while self.open and self.outbox:
+                sent = self.sock.send(self.outbox)
+                del self.outbox[:sent]
+        except (BlockingIOError, InterruptedError):
+            pass
+        except OSError:
+            self.close()
+
+    def close(self):
+        self.open = False
+        self.sock.close()
+
+
+class CommandServer(object):
+    """Serves every connection from poll(), which Live's display tick calls.
+
+    `start(command, reply)` runs a command and calls `reply` once, either
+    before returning or on a later tick. `may_start(command)` can hold one back.
+    """
+
+    def __init__(self, address, start, may_start=lambda command: True):
+        self._start = start
+        self._may_start = may_start
+        self._connections = []
+        self._polling = False
+        self._listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            self._listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self._listener.bind(address)
+            self._listener.listen(16)
+            self._listener.setblocking(False)
+        except OSError:
+            self._listener.close()
+            raise
+        self.address = self._listener.getsockname()
+
+    def poll(self):
+        # A dialog opened by a command can run Live's ticks inside that command.
+        if self._polling:
+            return
+        self._polling = True
+        try:
+            self._serve()
+        finally:
+            self._polling = False
+
+    def _serve(self):
+        self._accept()
+        deadline = time.monotonic() + TICK_BUDGET_SECONDS
+        for connection in self._connections:
+            connection.receive()
+        for connection in self._connections:
+            while connection.open and not connection.busy and time.monotonic() < deadline:
+                if not self._start_next(connection):
+                    break
+            connection.flush()
+        # Whoever was served last goes first, so a full tick starves nobody.
+        self._connections = [c for c in reversed(self._connections) if c.open]
+
+    def _accept(self):
+        while True:
+            try:
+                sock, _ = self._listener.accept()
+            except OSError:
+                return  # nobody is waiting
+            self._connections.append(Connection(sock))
+
+    def _start_next(self, connection):
+        """Start the connection's next command; False when there is none to start."""
+        line = connection.peek_line()
+        if line is None:
+            return False
+        if not line.strip():
+            connection.drop_line(line)
+            return True
+        try:
+            command = json.loads(line)
+            if not isinstance(command, dict):
+                raise ValueError("a command must be an object")
+        except ValueError as e:
+            connection.drop_line(line)
+            connection.send({"status": "error", "message": "not a valid command: %s" % e})
+            return True
+        if not self._may_start(command):
+            return False
+        connection.drop_line(line)
+        connection.busy = True
+
+        def reply(response):
+            connection.busy = False
+            if command.get("id") is not None:
+                response["id"] = command["id"]
+            if connection.open:
+                connection.send(response)
+
+        self._start(command, reply)
+        return True
+
+    def close(self):
+        self._listener.close()
+        for connection in self._connections:
+            connection.close()
+        self._connections = []
+
+
+class Job(object):
+    """One command from start to reply, however many ticks it takes."""
+
+    def __init__(self, command_type, reply, log):
+        self.command_type = command_type
+        self.done = False
+        self._reply = reply
+        self._log = log
+        self._cleanup = None
+
+    def on_failure(self, cleanup):
+        """Run `cleanup` if a later step raises. The job's own ending calls it too,
+        so the returned function only acts once."""
+        ran = []
+
+        def once():
+            if not ran:
+                ran.append(True)
+                cleanup()
+
+        self._cleanup = once
+        return once
+
+    def respond(self, outcome):
+        if self.done:
+            return
+        self.done = True
+        if "error" in outcome:
+            self._reply({"status": "error", "message": outcome["error"]})
+        else:
+            self._reply({"status": "success", "result": outcome["ok"]})
+
+    def fail(self, error):
+        self._log("%s failed: %s" % (self.command_type, traceback.format_exc()))
+        if self._cleanup is not None:
+            try:
+                self._cleanup()
+            except Exception:
+                self._log("cleanup failed: %s" % traceback.format_exc())
+        self.respond({"error": str(error) or error.__class__.__name__})
+
+
 def create_instance(c_instance):
-    return AbletonMCP(c_instance)
+    return Empedokles(c_instance)
 
 
-class AbletonMCP(ControlSurface):
+class Empedokles(ControlSurface):
     """Serves Live's object model over TCP."""
 
     def __init__(self, c_instance):
-        ControlSurface.__init__(self, c_instance)
-        self.log_message("Crableton %s starting" % SCRIPT_VERSION)
-
+        super().__init__(c_instance)
         self._song_ref = self.song()
-        self.running = False
-        self.server = None
-        self.server_thread = None
-        self.client_threads = []
-
         self._handlers = self._build_handlers()
+        self._server = None
+        try:
+            self._server = CommandServer(
+                (HOST, DEFAULT_PORT), self._start_command, self._may_start)
+            status = "listening on port %d" % DEFAULT_PORT
+        except OSError as e:
+            status = "port %d unavailable, %s" % (DEFAULT_PORT, e)
+        self.log_message("Empedokles %s: %s" % (SCRIPT_VERSION, status))
+        self.show_message("Empedokles %s: %s" % (SCRIPT_VERSION, status))
 
-        self.start_server()
-        self.show_message("Crableton %s: listening on port %d" % (SCRIPT_VERSION, DEFAULT_PORT))
-
-    # ── Lifecycle ────────────────────────────────────────────────────────────
+    def update_display(self):
+        self._release_finished_edit()
+        super().update_display()  # runs the deferred steps, whose replies go out below
+        if self._server:
+            self._server.poll()
 
     def disconnect(self):
-        self.log_message("Crableton disconnecting")
-        self.running = False
-        if self.server:
-            try:
-                self.server.close()
-            except Exception:
-                pass
-            self.server = None
-        ControlSurface.disconnect(self)
-
-    def start_server(self):
-        try:
-            self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self.server.bind((HOST, DEFAULT_PORT))
-            self.server.listen(8)
-            self.running = True
-            self.server_thread = threading.Thread(target=self._server_thread)
-            self.server_thread.daemon = True
-            self.server_thread.start()
-            self.log_message("Listening on %s:%d" % (HOST, DEFAULT_PORT))
-        except Exception as e:
-            self.log_message("Could not start server: %s" % e)
-            self.show_message("Crableton: port %d unavailable, %s" % (DEFAULT_PORT, e))
-
-    def _server_thread(self):
-        try:
-            self.server.settimeout(1.0)
-            while self.running:
-                try:
-                    client, address = self.server.accept()
-                except socket.timeout:
-                    continue
-                except Exception:
-                    if self.running:
-                        self.log_message("Accept failed: %s" % traceback.format_exc())
-                    continue
-
-                thread = threading.Thread(target=self._handle_client, args=(client,))
-                thread.daemon = True
-                thread.start()
-                self.client_threads = [t for t in self.client_threads if t.is_alive()]
-                self.client_threads.append(thread)
-        except Exception:
-            self.log_message("Server thread died: %s" % traceback.format_exc())
-
-    def _handle_client(self, client):
-        """One command at a time per connection; the MCP server opens several."""
-        buffer = ""
-        try:
-            client.settimeout(None)
-            while self.running:
-                data = client.recv(65536)
-                if not data:
-                    break
-                try:
-                    buffer += data.decode("utf-8")
-                except AttributeError:
-                    buffer += data
-
-                # Commands are newline-delimited, but tolerate a client that
-                # sends bare concatenated JSON.
-                while True:
-                    command, buffer = self._take_command(buffer)
-                    if command is None:
-                        break
-                    response = self._process_command(command)
-                    payload = json.dumps(response) + "\n"
-                    try:
-                        client.sendall(payload.encode("utf-8"))
-                    except AttributeError:
-                        client.sendall(payload)
-        except Exception:
-            self.log_message("Client handler stopped: %s" % traceback.format_exc())
-        finally:
-            try:
-                client.close()
-            except Exception:
-                pass
-
-    @staticmethod
-    def _take_command(buffer):
-        """Pull one complete JSON object off the front of the buffer."""
-        stripped = buffer.lstrip()
-        if not stripped:
-            return None, ""
-        decoder = json.JSONDecoder()
-        try:
-            command, end = decoder.raw_decode(stripped)
-        except ValueError:
-            return None, buffer  # incomplete; wait for more
-        return command, stripped[end:]
+        if self._exclusive is not None and not self._exclusive.done:
+            self._exclusive.fail(RuntimeError("the control surface was disconnected"))
+        if self._server:
+            self._server.close()
+            self._server = None
+        super().disconnect()
 
     # ── Dispatch ─────────────────────────────────────────────────────────────
 
-    def _process_command(self, command):
-        command_id = command.get("id")
-        try:
-            result = self._run(command.get("type", ""), command.get("params") or {})
-            response = {"status": "success", "result": result}
-        except Exception as e:
-            self.log_message("%s failed: %s" % (command.get("type"), traceback.format_exc()))
-            response = {"status": "error", "message": str(e) or e.__class__.__name__}
-        if command_id is not None:
-            response["id"] = command_id
-        return response
+    # The job whose code is running now, and the last edit to span several ticks.
+    # Until that one is done only reads may start, or an edit could land between
+    # its steps.
+    _job = None
+    _exclusive = None
 
-    def _run(self, command_type, params):
-        if command_type == "get_script_info":
-            return self._get_script_info()
-        if command_type == "batch":
-            return self._on_main_thread(self._batch, params)
+    def _release_finished_edit(self):
+        """Let edits start again, a tick after the last multi-tick edit ended.
 
-        handler = self._handlers.get(command_type)
-        if handler is None:
-            raise KeyError("unknown command: %s" % command_type)
-        return self._on_main_thread(handler, params)
-
-    def _on_main_thread(self, handler, params):
-        """Run a handler on Live's main thread and wait for its result.
-
-        A handler may return DEFERRED and call ``respond`` itself later, which
-        is how anything needing more than one tick is expressed.
+        Its final playhead move only lands on the next tick; an edit starting
+        before then would record the wrong position to return to.
         """
-        answer = queue.Queue(1)
+        if self._exclusive is not None and self._exclusive.done:
+            self._exclusive = None
 
-        def task():
-            try:
-                result = handler(params, answer.put)
-                if result is not DEFERRED:
-                    answer.put({"ok": result})
-            except Exception as e:
-                self.log_message("main-thread task failed: %s" % traceback.format_exc())
-                answer.put({"error": str(e) or e.__class__.__name__})
+    def _may_start(self, command):
+        if self._exclusive is None:
+            return True
+        return self._is_read(command.get("type"))
 
+    @staticmethod
+    def _is_read(command_type):
+        return str(command_type).startswith(READ_PREFIXES)
+
+    def _start_command(self, command, reply):
+        command_type = command.get("type", "")
+        job = Job(command_type, reply, self.log_message)
+
+        def run():
+            handler = self._handlers.get(command_type)
+            if handler is None:
+                raise ValueError("unknown command: %s" % command_type)
+            result = handler(command.get("params") or {}, job.respond)
+            if result is not DEFERRED:
+                job.respond({"ok": result})
+            elif not self._is_read(command_type):
+                self._exclusive = job
+
+        self._run_step(job, run)
+
+    def _run_step(self, job, step):
+        """Run one step of a job, ending the job if the step raises."""
+        if job is not None and job.done:
+            return
+        outer, self._job = self._job, job
         try:
-            self.schedule_message(0, task)
-        except AssertionError:
-            task()  # already on the main thread
-
-        try:
-            outcome = answer.get(timeout=100.0)
-        except queue.Empty:
-            raise RuntimeError("Live did not finish the operation in time")
-
-        if "error" in outcome:
-            raise RuntimeError(outcome["error"])
-        return outcome["ok"]
+            step()
+        except Exception as e:
+            if job is None:
+                raise
+            job.fail(e)
+        finally:
+            self._job = outer
 
     def _defer(self, ticks, fn):
-        """Run fn after `ticks` main-thread ticks."""
+        """Run fn, as the next step of the current job, after `ticks` ticks.
+
+        A handler that defers returns DEFERRED and calls `respond` itself.
+        """
         if ticks <= 0:
             fn()
             return
+        job = self._job
+        self._schedule(ticks, lambda: self._run_step(job, fn))
+
+    def _schedule(self, ticks, fn):
         self.schedule_message(ticks, fn)
+
+    def _on_failure(self, cleanup):
+        """Make sure `cleanup` runs even if a later step of this job raises."""
+        return cleanup if self._job is None else self._job.on_failure(cleanup)
 
     def _batch(self, params, respond):
         """Run a list of commands in one main-thread pass.
 
-        This is the reason batching is worth having: each command otherwise
-        costs a socket round trip plus a scheduling tick, and the user watches
-        the set change one step at a time.
+        Sent separately, each command waits for its own tick, and the user
+        watches the set change one step at a time.
         """
         commands = params.get("commands") or []
         stop_on_error = params.get("stop_on_error", True)
@@ -416,7 +554,7 @@ class AbletonMCP(ControlSurface):
 
         for step, command in enumerate(commands):
             command_type = command.get("type", "")
-            handler = self._handlers.get(command_type)
+            handler = None if command_type == "batch" else self._handlers.get(command_type)
             if handler is None:
                 outcome = {"step": step, "command": command_type,
                            "status": "error", "message": "unknown command"}
@@ -447,7 +585,7 @@ class AbletonMCP(ControlSurface):
             "results": results,
         }
 
-    def _get_script_info(self):
+    def _get_script_info(self, params, respond):
         song = self._song_ref
         # Ask the class, not a clip in the set: a set with no Session clips
         # would otherwise report no envelope support at all.
@@ -460,12 +598,12 @@ class AbletonMCP(ControlSurface):
 
         first_track = song.tracks[0] if len(song.tracks) else None
         return {
-            "name": "Crableton",
+            "name": "Empedokles",
             "script_version": SCRIPT_VERSION,
             "protocol_version": PROTOCOL_VERSION,
             "port": DEFAULT_PORT,
             "live_version": self._live_version(),
-            "capabilities": sorted(self._handlers.keys()) + ["batch", "get_script_info"],
+            "capabilities": sorted(self._handlers),
             "features": {
                 "batch": True,
                 "clip_envelopes": clip_envelopes,
@@ -492,6 +630,8 @@ class AbletonMCP(ControlSurface):
 
     def _build_handlers(self):
         return {
+            "batch": self._batch,
+            "get_script_info": self._get_script_info,
             # song / transport
             "describe_live_object": self._describe_live_object,
             "get_session_info": self._get_session_info,
@@ -1622,7 +1762,7 @@ class AbletonMCP(ControlSurface):
         """(group name, its position in sources) for a grouped track, else None.
 
         Live 12.4 reads 0 on the meters of tracks inside a group while the
-        group track meters their sum (issue #3).
+        group track meters their sum.
         """
         if not self._get(track, "is_grouped", False):
             return None
@@ -1720,7 +1860,7 @@ class AbletonMCP(ControlSurface):
 
     @staticmethod
     def _probe_options(params):
-        """Optional probe_entry tuning, with the defaults tuned on issue #3's cases."""
+        """Optional probe_entry tuning."""
         options = {
             "silent": float(params.get("silent") if params.get("silent") is not None
                             else ENTRY_SILENT),
@@ -1778,6 +1918,8 @@ class AbletonMCP(ControlSurface):
             if not was_playing:
                 song.stop_playing()
             song.current_song_time = original
+
+        restore = self._on_failure(restore)
 
         def fail(e):
             try:
@@ -1845,7 +1987,7 @@ class AbletonMCP(ControlSurface):
         """Find a dropout in a track's per-beat minimum levels, relative to its own level.
 
         Live's meters fall slowly, so a short dropout never reaches silence: it
-        shows as a fall in the per-beat minimum (issue #3). The reference is the
+        shows as a fall in the per-beat minimum. The reference is the
         median of the minimums in the beats before `beat`: before_min would be
         the dip itself when meter lag puts it a beat early, and before_avg is
         pulled up by held peaks. A fall of `dip_depth` below it, starting no
@@ -1903,7 +2045,7 @@ class AbletonMCP(ControlSurface):
         """Classify each track's change at `beat` from its meter samples.
 
         Live's meters hold peaks and fall slowly, so averages blur short events
-        (issue #3). An entry or rise only counts when it holds for `persist`
+       . An entry or rise only counts when it holds for `persist`
         beats beyond the meter's own `decay`, since one sparse hit keeps the
         meter up for about that long. Dips and exits are judged relative to the
         track's own level by _relative_drop.
@@ -2307,10 +2449,9 @@ class AbletonMCP(ControlSurface):
 
         envelope = clip.automation_envelope(parameter)
         if envelope is None:
-            # An Arrangement copy can hold clip envelopes, but
-            # `automation_envelope(parameter)` will not resolve them, the parameter object belongs to the track, not the
-            # placed copy. They are still reachable by walking the clip's own
-            # envelope collection.
+            # An Arrangement copy can hold clip envelopes that
+            # `automation_envelope(parameter)` will not resolve, because the
+            # parameter belongs to the track. Walk the clip's own collection.
             envelope = self._envelope_from_collection(clip, parameter)
         if envelope is not None or not create:
             return clip, parameter, envelope
@@ -4128,7 +4269,7 @@ class AbletonMCP(ControlSurface):
             if was_playing:
                 song.continue_playing()
 
-        return was_playing, restore
+        return was_playing, self._on_failure(restore)
 
     def _place_playhead(self, target, done, moves=()):
         """Move the playhead onto `target` and call done(landed, problem).

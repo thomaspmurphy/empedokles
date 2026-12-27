@@ -94,16 +94,24 @@ pub fn tools() -> Vec<ToolDef> {
         ToolDef::new(
             "device_reference",
             "__local_device_reference",
-            "What Live's stock devices actually do: which of a device's parameters matter,              what each one changes musically, which are worth automating, and the traps              (Roar's saturation crowding the parts above it, Auto Filter's Filter Morph being              inert outside Morph mode, reverb on a bass muddying a mix). Pair it with              `get_device_parameters`, which gives the live values but cannot say which of              forty knobs is the one you want. Call with no arguments to list the devices              covered.",
+            "What Live's stock devices actually do: which of a device's parameters matter, \
+             what each one changes musically, which are worth automating, and the traps \
+             (Roar's saturation crowding the parts above it, Auto Filter's Filter Morph being \
+             inert outside Morph mode, reverb on a bass muddying a mix). Pair it with \
+             `get_device_parameters`, which gives the live values but cannot say which of \
+             forty knobs is the one you want. Call with no arguments to list the devices \
+             covered.",
         )
         .read_only()
         .opt_text(
             "device",
-            "A device to describe, by the `class_name` Live reports (e.g. \"InstrumentVector\",              \"AutoFilter\") or its display name (\"Wavetable\", \"Auto Filter\").",
+            "A device to describe, by the `class_name` Live reports (e.g. \"InstrumentVector\", \
+             \"AutoFilter\") or its display name (\"Wavetable\", \"Auto Filter\").",
         )
         .opt_text(
             "query",
-            "Free-text search over device summaries and parameters, e.g. \"cutoff\",              \"saturation\", \"widen\".",
+            "Free-text search over device summaries and parameters, e.g. \"cutoff\", \
+             \"saturation\", \"widen\".",
         ),
     ]
 }

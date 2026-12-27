@@ -6,11 +6,11 @@ use clap::{Parser, Subcommand};
 use rmcp::ServiceExt;
 use rmcp::transport::stdio;
 
-use crableton::{AbletonServer, Config, LiveClient, ToolRegistry, install, tools};
+use empedokles::{AbletonServer, Config, LiveClient, ToolRegistry, install, tools};
 
 #[derive(Parser)]
 #[command(
-    name = "crableton",
+    name = "empedokles",
     version,
     about = "A fast MCP server for Ableton Live"
 )]
@@ -48,14 +48,14 @@ fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "crableton=info".into()),
+                .unwrap_or_else(|_| "empedokles=info".into()),
         )
         .init();
 
     let cli = Cli::parse();
     let registry = || {
         Arc::new(ToolRegistry::new(tools::selected(
-            std::env::var("CRABLETON_TOOLSETS").ok().as_deref(),
+            std::env::var("EMPEDOKLES_TOOLSETS").ok().as_deref(),
         )))
     };
 
@@ -80,7 +80,7 @@ async fn serve(tools: Arc<ToolRegistry>) -> Result<()> {
         addr = %config.addr(),
         pool = config.pool_size,
         tools = tools.len(),
-        "crableton starting"
+        "empedokles starting"
     );
 
     let live = LiveClient::new(config);
@@ -90,7 +90,7 @@ async fn serve(tools: Arc<ToolRegistry>) -> Result<()> {
     match live.script_info().await {
         Ok(info) => tracing::info!(
             version = %info.get("script_version").and_then(|v| v.as_str()).unwrap_or("unknown"),
-            "connected to the Crableton Remote Script"
+            "connected to the Empedokles Remote Script"
         ),
         Err(e) => tracing::warn!(error = %e, "not connected to Live yet; will retry per request"),
     }
@@ -107,7 +107,7 @@ async fn serve(tools: Arc<ToolRegistry>) -> Result<()> {
 
 async fn doctor(tools: Arc<ToolRegistry>) -> Result<()> {
     let config = Config::from_env();
-    println!("crableton {}", env!("CARGO_PKG_VERSION"));
+    println!("empedokles {}", env!("CARGO_PKG_VERSION"));
     println!("  tools exposed:  {}", tools.len());
     println!("  Live address:   {}", config.addr());
 
@@ -120,7 +120,7 @@ async fn doctor(tools: Arc<ToolRegistry>) -> Result<()> {
                 if script.exists() {
                     format!("installed at {}", script.display())
                 } else {
-                    "not installed, run `crableton install`".to_string()
+                    "not installed, run `empedokles install`".to_string()
                 }
             );
         }
@@ -134,7 +134,7 @@ async fn doctor(tools: Arc<ToolRegistry>) -> Result<()> {
             println!(
                 "  Script version: {} (this binary bundles {})",
                 info.get("script_version").and_then(|v| v.as_str()).unwrap_or("unknown"),
-                crableton::REMOTE_SCRIPT_VERSION
+                empedokles::REMOTE_SCRIPT_VERSION
             );
             let commands = info
                 .get("capabilities")
@@ -164,18 +164,18 @@ async fn doctor(tools: Arc<ToolRegistry>) -> Result<()> {
 fn run_install(user_library: Option<&std::path::Path>) -> Result<()> {
     let installed = install::install(user_library)?;
     match &installed.replaced_version {
-        Some(old) if old == crableton::REMOTE_SCRIPT_VERSION => {
+        Some(old) if old == empedokles::REMOTE_SCRIPT_VERSION => {
             println!("Remote Script already at {old}; rewrote it anyway.");
         }
-        Some(old) => println!("Updated the Remote Script from {old} to {}.", crableton::REMOTE_SCRIPT_VERSION),
-        None => println!("Installed Remote Script {}.", crableton::REMOTE_SCRIPT_VERSION),
+        Some(old) => println!("Updated the Remote Script from {old} to {}.", empedokles::REMOTE_SCRIPT_VERSION),
+        None => println!("Installed Remote Script {}.", empedokles::REMOTE_SCRIPT_VERSION),
     }
     println!("  {}", installed.path.display());
     println!();
     println!("Now, in Ableton Live:");
     println!("  1. Restart Live so it picks up the script.");
-    println!("  2. Settings > Tempo & MIDI > Control Surface: choose \"Crableton\".");
-    println!("  3. Run `crableton doctor` to confirm the connection.");
+    println!("  2. Settings > Tempo & MIDI > Control Surface: choose \"Empedokles\".");
+    println!("  3. Run `empedokles doctor` to confirm the connection.");
     Ok(())
 }
 

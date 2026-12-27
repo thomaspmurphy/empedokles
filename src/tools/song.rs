@@ -106,7 +106,7 @@ pub fn tools() -> Vec<ToolDef> {
         .opt_bool("punch_in", "Honour the loop start as a punch-in point.")
         .opt_bool("punch_out", "Honour the loop end as a punch-out point.")
         .opt_bool("follow_song", "Scroll the view to follow the playhead.")
-        .opt_bool("back_to_arranger", "Clear the 'Back to Arrangement' state, re-enabling Arrangement playback after Session clips overrode it.")
+        .opt_bool("back_to_arranger", "Set false to return to the Arrangement after Session clips overrode it. True means Session is overriding, so setting true does not return to it.")
         .opt_text("clip_trigger_quantization", "Global launch quantization for clips and scenes.")
         .choices(GRID)
         .opt_text("midi_recording_quantization", "Quantization applied to newly recorded MIDI.")

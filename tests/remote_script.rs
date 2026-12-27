@@ -3,13 +3,10 @@
 //! a command added on one side and forgotten on the other fails here rather
 //! than at the first tool call against a live set.
 
-use crableton::{REMOTE_SCRIPT, REMOTE_SCRIPT_VERSION, tools};
+use empedokles::{REMOTE_SCRIPT, REMOTE_SCRIPT_VERSION, tools};
 use std::collections::HashSet;
 
-/// Commands the Remote Script routes before the handler table.
-const SPECIAL_COMMANDS: &[&str] = &["batch", "get_script_info"];
-
-/// Commands crableton answers itself. Either it never touches Live (the
+/// Commands empedokles answers itself. Either it never touches Live (the
 /// bundled references) or it gathers its own snapshot (the analyses), so
 /// neither needs a handler in the Remote Script.
 fn is_local(command: &str) -> bool {
@@ -72,9 +69,7 @@ fn every_tool_command_has_a_remote_handler() {
     let missing: Vec<_> = tools::all()
         .iter()
         .filter(|tool| !is_local(tool.command))
-        .filter(|tool| {
-            !handlers.contains(tool.command) && !SPECIAL_COMMANDS.contains(&tool.command)
-        })
+        .filter(|tool| !handlers.contains(tool.command))
         .map(|tool| format!("{} -> {}", tool.name, tool.command))
         .collect();
 
@@ -156,4 +151,20 @@ fn handlers_all_take_the_deferred_response_argument() {
         .collect();
 
     assert!(bad.is_empty(), "handlers with the wrong signature: {bad:#?}");
+}
+
+#[test]
+fn read_only_tools_are_exactly_the_commands_safe_to_repeat() {
+    for tool in tools::all() {
+        if is_local(tool.command) {
+            continue;
+        }
+        assert_eq!(
+            tool.read_only,
+            empedokles::live::protocol::is_read_only(tool.command),
+            "`{}` sends `{}`",
+            tool.name,
+            tool.command
+        );
+    }
 }

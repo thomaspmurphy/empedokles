@@ -8,9 +8,13 @@ Live 11's extended note API and the older tuple API.
 Run with: python3 remote_script/test_remote_script.py
 """
 
+import json
 import math
 import os
+import socket
 import sys
+import threading
+import time
 import types
 import unittest
 
@@ -53,17 +57,17 @@ sys.modules.setdefault("Live", live)
 sys.modules.setdefault("Live.Clip", live_clip)
 sys.modules.setdefault("Live.Envelope", live_envelope)
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "Crableton"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "Empedokles"))
 import importlib.util
 
 spec = importlib.util.spec_from_file_location(
-    "abletonmcp",
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "Crableton", "__init__.py"),
+    "empedokles_remote_script",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "Empedokles", "__init__.py"),
 )
 mcp = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mcp)
 
-AbletonMCP = mcp.AbletonMCP
+Empedokles = mcp.Empedokles
 
 
 class FakeParameter(object):
@@ -73,27 +77,196 @@ class FakeParameter(object):
         self.automation_state = 0
 
 
-class TakeCommandTests(unittest.TestCase):
-    """The socket framing: newline-delimited, but tolerant of bare JSON."""
+class CommandServerTests(unittest.TestCase):
+    """The transport, over real sockets, with the test calling the tick."""
 
-    def test_reads_one_command_and_keeps_the_rest(self):
-        command, rest = AbletonMCP._take_command('{"type":"a"}\n{"type":"b"}\n')
-        self.assertEqual(command["type"], "a")
-        command, rest = AbletonMCP._take_command(rest)
-        self.assertEqual(command["type"], "b")
-        self.assertEqual(AbletonMCP._take_command(rest), (None, ""))
+    def setUp(self):
+        self.started = []
+        self.held = set()
+        self.waiting = []
+        self.server = mcp.CommandServer(
+            ("127.0.0.1", 0), self.start, lambda command: command["type"] not in self.held)
+        self.addCleanup(self.server.close)
 
-    def test_waits_for_an_incomplete_command(self):
-        partial = '{"type":"set_tem'
-        command, rest = AbletonMCP._take_command(partial)
-        self.assertIsNone(command)
-        self.assertEqual(rest, partial)
+    def start(self, command, reply):
+        self.started.append(command["type"])
+        if command["type"] == "slow":
+            self.waiting.append(reply)
+        else:
+            reply({"echo": command["type"], "value": command.get("value")})
 
-    def test_accepts_undelimited_commands(self):
-        command, rest = AbletonMCP._take_command('{"type":"a"}{"type":"b"}')
-        self.assertEqual(command["type"], "a")
-        command, _ = AbletonMCP._take_command(rest)
-        self.assertEqual(command["type"], "b")
+    def connect(self):
+        return _Client(self, self.server.address)
+
+    def tick(self, count=1):
+        for _ in range(count):
+            time.sleep(0.01)  # let the loopback deliver
+            self.server.poll()
+
+    def test_answers_in_order_within_one_tick(self):
+        client = self.connect()
+        client.write(b'{"type":"a","id":1}\n\n{"type":"b","id":2}\n')
+        self.tick()
+        self.assertEqual([client.read()["id"], client.read()["id"]], [1, 2])
+
+    def test_reassembles_a_command_split_inside_a_character(self):
+        client = self.connect()
+        data = '{"type":"a","value":"Fl\u00f6te"}\n'.encode("utf-8")
+        cut = data.index(b"\xc3") + 1
+        client.write(data[:cut])
+        self.tick()
+        self.assertEqual(self.started, [])
+        client.write(data[cut:])
+        self.tick()
+        self.assertEqual(client.read()["value"], "Fl\u00f6te")
+
+    def test_malformed_input_is_reported_and_the_connection_survives(self):
+        client = self.connect()
+        client.write(b'{"type": oops}\n[1]\n{"type":"b"}\n')
+        self.tick()
+        self.assertEqual(client.read()["status"], "error")
+        self.assertEqual(client.read()["status"], "error")
+        self.assertEqual(client.read()["echo"], "b")
+
+    def test_a_command_whose_client_gave_up_is_never_started(self):
+        client = self.connect()
+        client.write(b'{"type":"a"}\n')
+        client.close()
+        self.tick(2)
+        self.assertEqual(self.started, [])
+
+    def test_a_slow_command_only_holds_up_its_own_connection(self):
+        slow, quick = self.connect(), self.connect()
+        slow.write(b'{"type":"slow","id":1}\n{"type":"next","id":2}\n')
+        quick.write(b'{"type":"quick"}\n')
+        self.tick(2)
+        self.assertEqual(quick.read()["echo"], "quick")
+        self.assertNotIn("next", self.started)
+        self.waiting.pop()({"echo": "slow"})
+        self.tick()
+        self.assertEqual([slow.read()["id"], slow.read()["id"]], [1, 2])
+
+    def test_a_held_command_starts_once_it_is_allowed(self):
+        client = self.connect()
+        self.held.add("edit")
+        client.write(b'{"type":"edit"}\n')
+        self.tick(2)
+        self.assertEqual(self.started, [])
+        self.held.clear()
+        self.tick()
+        self.assertEqual(client.read()["echo"], "edit")
+
+    def test_large_messages_pass_both_ways(self):
+        client = self.connect()
+        size = 6000000
+        payload = json.dumps({"type": "a", "value": "x" * size}).encode() + b"\n"
+        writer = threading.Thread(target=client.write, args=(payload,))
+        received = []
+        reader = threading.Thread(target=lambda: received.append(client.read()))
+        writer.start()
+        reader.start()
+        for _ in range(500):
+            self.tick()
+            if received:
+                break
+        writer.join(5)
+        reader.join(5)
+        self.assertEqual(len(received[0]["value"]), size)
+
+    def test_a_nested_tick_does_nothing(self):
+        client = self.connect()
+        self.server._start = lambda command, reply: (self.server.poll(), reply({"echo": "a"}))
+        client.write(b'{"type":"a"}\n')
+        self.tick()
+        self.assertEqual(client.read()["echo"], "a")
+
+    def test_closing_ends_connections_and_frees_the_port(self):
+        client = self.connect()
+        self.tick()
+        self.server.close()
+        self.assertEqual(client.readline(), b"")
+        mcp.CommandServer(self.server.address, self.start).close()
+
+    def test_replies_json_cannot_carry_are_still_sent(self):
+        line = mcp._encode({"level": float("nan"), "all": [float("inf"), 1.5], "odd": {1}})
+        reply = json.loads(line)
+        self.assertEqual((reply["level"], reply["all"]), (None, [None, 1.5]))
+
+
+class _Client(object):
+    def __init__(self, case, address):
+        self.sock = socket.create_connection(address, timeout=5)
+        self.replies = self.sock.makefile("rb")
+        self.write = self.sock.sendall
+        self.readline = self.replies.readline
+        case.addCleanup(self.close)
+
+    def read(self):
+        return json.loads(self.readline())
+
+    def close(self):
+        self.replies.close()
+        self.sock.close()
+
+
+class JobTests(unittest.TestCase):
+    """Commands that take several ticks, started as the transport starts them."""
+
+    def setUp(self):
+        self.live = a_set()
+        self.live.song.clip_trigger_quantization = 4
+        self.script = self.live.script
+        self.script._handlers = self.script._build_handlers()
+
+    def start(self, command_type, **params):
+        replies = []
+        self.script._start_command({"type": command_type, "params": params}, replies.append)
+        return replies
+
+    def tick(self, count=1):
+        for _ in range(count):
+            self.script._release_finished_edit()
+            self.live.tick()
+
+    def test_queued_locator_edits_leave_the_playhead_where_it_was(self):
+        queue = [("A", 8.0), ("B", 32.0)]
+        replies = []
+        for _ in range(40):
+            self.tick()
+            if queue and self.script._may_start({"type": "create_locator"}):
+                name, at = queue.pop(0)
+                replies.append(self.start("create_locator", time=at, name=name))
+        self.tick()
+        self.assertEqual([r[0]["status"] for r in replies], ["success", "success"])
+        self.assertEqual([c.time for c in self.live.song.cue_points], [8.0, 32.0])
+        self.assertEqual(self.live.song.current_song_time, 0.0)
+
+    def test_edits_wait_for_a_multi_tick_edit_and_reads_do_not(self):
+        replies = self.start("create_locator", time=8.0, name="A")
+        self.assertFalse(self.script._may_start({"type": "create_locator"}))
+        self.assertFalse(self.script._may_start({"type": "set_tempo"}))
+        self.assertTrue(self.script._may_start({"type": "get_locators"}))
+        self.tick(20)
+        self.assertEqual(replies[0]["result"]["name"], "A")
+        self.assertTrue(self.script._may_start({"type": "create_locator"}))
+
+    def test_a_step_that_raises_restores_the_transport_and_answers(self):
+        self.live.song.add_cue(8.0)
+
+        def refuse():
+            raise RuntimeError("Live said no")
+
+        self.live.song.set_or_delete_cue = refuse
+        replies = self.start("delete_locator", index=0)
+        self.tick(20)
+        self.assertEqual(replies, [{"status": "error", "message": "Live said no"}])
+        self.assertEqual(self.live.song.clip_trigger_quantization, 4)
+        self.assertTrue(self.script._may_start({"type": "set_tempo"}))
+
+    def test_unknown_commands_and_nested_batches_are_refused(self):
+        self.assertEqual(self.start("no_such_command")[0]["status"], "error")
+        nested = self.start("batch", commands=[{"type": "batch", "params": {}}])
+        self.assertEqual(nested[0]["result"]["failed"], 1)
 
 
 class EnumMappingTests(unittest.TestCase):
@@ -113,7 +286,7 @@ class EnumMappingTests(unittest.TestCase):
 
 class NoteValidationTests(unittest.TestCase):
     def test_fills_in_defaults(self):
-        notes = AbletonMCP._validate_notes([{"pitch": 60, "start_time": 0, "duration": 1}])
+        notes = Empedokles._validate_notes([{"pitch": 60, "start_time": 0, "duration": 1}])
         self.assertEqual(notes[0]["velocity"], 100)
         self.assertFalse(notes[0]["mute"])
         self.assertIsNone(notes[0]["probability"])
@@ -126,11 +299,11 @@ class NoteValidationTests(unittest.TestCase):
             ({"pitch": 60, "duration": 1}, "start_time"),
         ):
             with self.assertRaises(ValueError) as caught:
-                AbletonMCP._validate_notes([bad])
+                Empedokles._validate_notes([bad])
             self.assertIn(expected, str(caught.exception))
 
     def test_clamps_velocity_and_probability(self):
-        notes = AbletonMCP._validate_notes([
+        notes = Empedokles._validate_notes([
             {"pitch": 60, "start_time": 0, "duration": 1,
              "velocity": 900, "probability": 5.0},
         ])
@@ -141,33 +314,33 @@ class NoteValidationTests(unittest.TestCase):
 class EnvelopePointTests(unittest.TestCase):
     def test_clamps_values_to_the_parameter_range_and_sorts(self):
         parameter = FakeParameter(0.0, 1.0)
-        points = AbletonMCP._validated_points([[4, 2.0], [0, -1.0]], parameter)
+        points = Empedokles._validated_points([[4, 2.0], [0, -1.0]], parameter)
         self.assertEqual(points, [[0.0, 0.0], [4.0, 1.0]])
 
     def test_rejects_empty_and_malformed_points(self):
         parameter = FakeParameter()
         with self.assertRaises(ValueError):
-            AbletonMCP._validated_points([], parameter)
+            Empedokles._validated_points([], parameter)
         with self.assertRaises(ValueError):
-            AbletonMCP._validated_points([[0]], parameter)
+            Empedokles._validated_points([[0]], parameter)
         with self.assertRaises(ValueError):
-            AbletonMCP._validated_points([[-1, 0.5]], parameter)
+            Empedokles._validated_points([[-1, 0.5]], parameter)
 
 
 class EnvelopeStepTests(unittest.TestCase):
     """Live only writes steps, so ramps are approximated. Check the shape."""
 
     def test_a_single_point_holds_across_the_clip(self):
-        steps = AbletonMCP._envelope_steps([[0.0, 0.5]], "linear", 0.25, 16.0)
+        steps = Empedokles._envelope_steps([[0.0, 0.5]], "linear", 0.25, 16.0)
         self.assertEqual(steps, [(0.0, 16.0, 0.5)])
 
     def test_step_interpolation_holds_each_value(self):
-        steps = AbletonMCP._envelope_steps(
+        steps = Empedokles._envelope_steps(
             [[0.0, 0.0], [4.0, 1.0]], "step", 0.25, 4.0)
         self.assertEqual(steps, [(0.0, 4.0, 0.0)])
 
     def test_linear_interpolation_covers_the_span_without_gaps(self):
-        steps = AbletonMCP._envelope_steps(
+        steps = Empedokles._envelope_steps(
             [[0.0, 0.0], [4.0, 1.0]], "linear", 0.5, 4.0)
         self.assertEqual(len(steps), 8)
 
@@ -185,12 +358,12 @@ class EnvelopeStepTests(unittest.TestCase):
         self.assertAlmostEqual(values[0], 1.0 - values[-1], places=9)
 
     def test_equal_endpoints_collapse_to_one_step(self):
-        steps = AbletonMCP._envelope_steps(
+        steps = Empedokles._envelope_steps(
             [[0.0, 0.7], [8.0, 0.7]], "linear", 0.0625, 8.0)
         self.assertEqual(steps, [(0.0, 8.0, 0.7)])
 
     def test_the_last_value_is_held_to_the_end_of_the_clip(self):
-        steps = AbletonMCP._envelope_steps(
+        steps = Empedokles._envelope_steps(
             [[0.0, 0.0], [4.0, 1.0]], "linear", 1.0, 16.0)
         self.assertAlmostEqual(steps[-1][0], 4.0)
         self.assertAlmostEqual(steps[-1][1], 12.0)
@@ -199,7 +372,7 @@ class EnvelopeStepTests(unittest.TestCase):
     def test_multi_segment_shapes_keep_their_corners(self):
         # The filter sweep shape: rise, hold, rise, fall.
         points = [[0.0, 0.25], [16.0, 0.60], [32.0, 0.60], [48.0, 0.75], [56.0, 0.30]]
-        steps = AbletonMCP._envelope_steps(points, "linear", 1.0, 56.0)
+        steps = Empedokles._envelope_steps(points, "linear", 1.0, 56.0)
 
         self.assertAlmostEqual(steps[0][0], 0.0)
         self.assertAlmostEqual(steps[-1][0] + steps[-1][1], 56.0, places=9)
@@ -213,23 +386,23 @@ class EnvelopeStepTests(unittest.TestCase):
         self.assertAlmostEqual(holds[0][2], 0.60)
 
     def test_zero_length_segments_are_skipped(self):
-        steps = AbletonMCP._envelope_steps(
+        steps = Empedokles._envelope_steps(
             [[4.0, 0.1], [4.0, 0.9], [8.0, 0.9]], "linear", 1.0, 8.0)
         self.assertTrue(all(length > 0 for _, length, _ in steps))
 
 
 class NoteWindowTests(unittest.TestCase):
     def test_defaults_to_the_whole_clip(self):
-        from_pitch, pitch_span, from_time, time_span = AbletonMCP._note_window({})
+        from_pitch, pitch_span, from_time, time_span = Empedokles._note_window({})
         self.assertEqual((from_pitch, pitch_span, from_time), (0, 128, 0.0))
         self.assertGreater(time_span, 100000)
 
     def test_a_pitch_window_spans_to_the_top_by_default(self):
-        from_pitch, pitch_span, _, _ = AbletonMCP._note_window({"from_pitch": 60})
+        from_pitch, pitch_span, _, _ = Empedokles._note_window({"from_pitch": 60})
         self.assertEqual((from_pitch, pitch_span), (60, 68))
 
     def test_explicit_windows_are_passed_through(self):
-        window = AbletonMCP._note_window(
+        window = Empedokles._note_window(
             {"from_time": 4, "time_span": 4, "from_pitch": 36, "pitch_span": 1})
         self.assertEqual(window, (36, 1, 4.0, 4.0))
 
@@ -302,7 +475,7 @@ class LegacyClip(object):
 
 
 def script_for(clip):
-    script = AbletonMCP.__new__(AbletonMCP)
+    script = Empedokles.__new__(Empedokles)
     script._resolve_clip = lambda params: clip
     return script
 
@@ -406,7 +579,7 @@ class ModifyNotesTests(unittest.TestCase):
             ([{"note_id": 1, "mute": True}, {"note_id": 1, "pitch": 3}], "twice"),
         ):
             with self.assertRaises(ValueError) as caught:
-                AbletonMCP._validated_note_edits(changes)
+                Empedokles._validated_note_edits(changes)
             self.assertIn(expected, str(caught.exception))
 
     def test_needs_the_extended_api(self):
@@ -774,15 +947,15 @@ class FakeSong(object):
 
 
 class LiveSetScript(object):
-    """An AbletonMCP over a fake set, with deferred work run on demand."""
+    """An Empedokles over a fake set, with deferred work run on demand."""
 
     def __init__(self, tracks):
         self.song = FakeSong(tracks)
-        self.script = AbletonMCP.__new__(AbletonMCP)
+        self.script = Empedokles.__new__(Empedokles)
         self.script._song_ref = self.song
         self.script.log_message = lambda message: None
         self.pending = []
-        self.script._defer = lambda ticks, fn: self.pending.append(fn)
+        self.script._schedule = lambda ticks, fn: self.pending.append(fn)
         # Each tick is a tenth of a second, as Live's display tick roughly is.
         self.clock = 0.0
         self.script._now = lambda: self.clock
@@ -1408,7 +1581,7 @@ class TrackNameGuardTests(unittest.TestCase):
         live = a_set()
         live.script._handlers = {}
         live.script.application = lambda: None
-        self.assertTrue(live.script._get_script_info()["features"]["track_name_guard"])
+        self.assertTrue(live.get_script_info({})["features"]["track_name_guard"])
 
     def test_a_guard_without_an_index_is_refused_rather_than_widened(self):
         live = a_set()
@@ -1457,7 +1630,7 @@ class CreateLocatorTests(unittest.TestCase):
 
 
 class LocatorPlayheadTests(unittest.TestCase):
-    """Issue #13: a stopped Live 12.4.6 playhead snapped beat 140 to 128."""
+    """A stopped Live 12.4.6 playhead snapped beat 140 to 128."""
 
     def run_deferred(self, live, call, params):
         responses = []
@@ -1808,7 +1981,7 @@ class MeterTests(unittest.TestCase):
 
 class HoldingMeterTrack(FakeTrack):
     """A meter like Live's: it catches every peak since the last read and falls
-    at `fall` per second (about what issue #3 measured), so short events smear
+    at `fall` per second (about what Live does), so short events smear
     across the following samples."""
 
     def __init__(self, name, signal, live, fall=0.35):
@@ -1847,7 +2020,7 @@ class HoldingMeterTrack(FakeTrack):
 
 
 class ProbeMeterDecayTests(unittest.TestCase):
-    """Issue #3, as measured in Live 12.4.6 at 120 bpm around bar 70 (beat 276)."""
+    """Meter traces measured in Live 12.4.6 at 120 bpm, around beat 276."""
 
     def probe(self, signals, params, playing_from=None, primed=None):
         live = LiveSetScript([])
@@ -1930,13 +2103,13 @@ class ProbeMeterDecayTests(unittest.TestCase):
 
 
 class RelativeDropTests(unittest.TestCase):
-    """Per-beat trace_min values measured in Live 12.4.6 (issue #3), from 5 beats
+    """Per-beat trace_min values measured in Live 12.4.6, from 5 beats
     before the probed beat."""
 
     def drop(self, mins, **options):
         beats = list(range(332, 332 + len(mins)))
-        opts = mcp.AbletonMCP._probe_options(options)
-        return mcp.AbletonMCP._relative_drop(beats, mins, 337, opts)
+        opts = mcp.Empedokles._probe_options(options)
+        return mcp.Empedokles._relative_drop(beats, mins, 337, opts)
 
     def test_a_three_beat_dropout_a_beat_early_is_a_dip(self):
         drop = self.drop([0.81, 0.81, 0.81, 0.402, 0.486, 0.802, 0.802, 0.802, 0.655, 0.555,
@@ -1975,11 +2148,11 @@ class RelativeDropTests(unittest.TestCase):
         self.assertIsNone(self.drop([0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8,
                                      0.8, 0.8], lag=0))
         with self.assertRaises(ValueError):
-            mcp.AbletonMCP._probe_options({"dip_depth": 1.5})
+            mcp.Empedokles._probe_options({"dip_depth": 1.5})
 
 
 class GroupedMeterTests(unittest.TestCase):
-    """Live 12.4 reads 0 on the meters of tracks inside a group (issue #3)."""
+    """Live 12.4 reads 0 on the meters of tracks inside a group."""
 
     def grouped_set(self):
         live = metered_set()

@@ -1,0 +1,29 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.thomaspmurphy/empedokles",
+  "title": "Empedokles for Ableton Live",
+  "description": "Read and edit a running Ableton Live set: tracks, clips, notes, devices, automation, arrangement.",
+  "repository": {
+    "url": "https://github.com/thomaspmurphy/empedokles",
+    "source": "github"
+  },
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "cargo",
+      "identifier": "empedokles",
+      "version": "0.1.0",
+      "transport": {
+        "type": "stdio"
+      }
+    },
+    {
+      "registryType": "mcpb",
+      "identifier": "https://github.com/thomaspmurphy/empedokles/releases/download/v0.1.0/empedokles.mcpb",
+      "version": "0.1.0",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

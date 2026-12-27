@@ -86,7 +86,7 @@ fn tagged(group: &'static str, defs: Vec<ToolDef>) -> impl Iterator<Item = ToolD
     })
 }
 
-/// Every tool crableton knows how to serve.
+/// Every tool empedokles knows how to serve.
 pub fn all() -> Vec<ToolDef> {
     tagged("meta", meta::tools())
         .chain(tagged("song", song::tools()))
@@ -101,7 +101,7 @@ pub fn all() -> Vec<ToolDef> {
         .collect()
 }
 
-/// The groups that can be switched off via `CRABLETON_TOOLSETS`.
+/// The groups that can be switched off via `EMPEDOKLES_TOOLSETS`.
 pub const GROUPS: &[&str] = &[
     "meta",
     "song",
@@ -162,7 +162,7 @@ mod tests {
     #[test]
     fn every_tool_addressing_a_track_accepts_the_name_guard() {
         for def in all() {
-            // Analysis tools read a snapshot crableton takes itself; they never
+            // Analysis tools read a snapshot empedokles takes itself; they never
             // write, so there is nothing to guard.
             if def.group == "analysis" {
                 continue;
