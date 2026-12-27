@@ -1,0 +1,13 @@
+{
+  "name": "empedokles",
+  "owner": {
+    "name": "Thomas Murphy"
+  },
+  "plugins": [
+    {
+      "name": "empedokles",
+      "source": "./",
+      "description": "Read and edit a running Ableton Live set: tracks, clips, notes, devices, automation, arrangement."
+    }
+  ]
+}

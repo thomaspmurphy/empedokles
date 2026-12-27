@@ -1,0 +1,117 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check the tag matches Cargo.toml
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+
+  build-macos:
+    needs: [test, version]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - run: lipo -create -output empedokles target/{aarch64,x86_64}-apple-darwin/release/empedokles
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: empedokles
+          if-no-files-found: error
+
+  build-windows:
+    needs: [test, version]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: target/release/empedokles.exe
+          if-no-files-found: error
+
+  crate:
+    needs: [build-macos, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
+  github-release:
+    needs: crate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          path: bundle/server
+          merge-multiple: true
+      - name: Pack the bundle and the Remote Script
+        run: |
+          # Artifacts lose their executable bit.
+          chmod +x bundle/server/empedokles
+          jq --arg v "${GITHUB_REF_NAME#v}" '.version = $v' packaging/manifest.json > bundle/manifest.json
+          npx --yes @anthropic-ai/mcpb@2.1.2 pack bundle empedokles.mcpb
+          (cd remote_script && zip ../Empedokles-remote-script.zip Empedokles/__init__.py)
+      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes empedokles.mcpb Empedokles-remote-script.zip
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  mcp-registry:
+    needs: github-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.28
+    steps:
+      - uses: actions/checkout@v5
+      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+      - name: Download and verify mcp-publisher
+        run: |
+          set -euo pipefail
+          archive=mcp-publisher_linux_amd64.tar.gz
+          base="https://github.com/modelcontextprotocol/registry/releases/download/$MCP_PUBLISHER_VERSION"
+          curl -fsSLO "$base/$archive"
+          curl -fsSLO "$base/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/$MCP_PUBLISHER_VERSION" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "$archive"
+          tar xzf "$archive" mcp-publisher
+      - name: Fill in the version and bundle hash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download "$GITHUB_REF_NAME" --pattern empedokles.mcpb
+          jq --arg v "${GITHUB_REF_NAME#v}" --arg sha "$(sha256sum empedokles.mcpb | cut -d' ' -f1)" '
+            .version = $v
+            | .packages[].version = $v
+            | (.packages[] | select(.registryType == "mcpb")) |= (
+                .identifier = "https://github.com/thomaspmurphy/empedokles/releases/download/v\($v)/empedokles.mcpb"
+                | .fileSha256 = $sha)
+          ' server.json > filled.json
+          mv filled.json server.json
+      - run: ./mcp-publisher login github-oidc
+      - run: ./mcp-publisher publish
