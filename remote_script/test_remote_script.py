@@ -223,13 +223,30 @@ class JobTests(unittest.TestCase):
         self.script._start_command({"type": command_type, "params": params}, replies.append)
         return replies
 
+    def tick(self, count=1):
+        for _ in range(count):
+            self.script._release_finished_edit()
+            self.live.tick()
+
+    def test_queued_locator_edits_leave_the_playhead_where_it_was(self):
+        queue = [("A", 8.0), ("B", 32.0)]
+        replies = []
+        for _ in range(40):
+            self.tick()
+            if queue and self.script._may_start({"type": "create_locator"}):
+                name, at = queue.pop(0)
+                replies.append(self.start("create_locator", time=at, name=name))
+        self.tick()
+        self.assertEqual([r[0]["status"] for r in replies], ["success", "success"])
+        self.assertEqual([c.time for c in self.live.song.cue_points], [8.0, 32.0])
+        self.assertEqual(self.live.song.current_song_time, 0.0)
+
     def test_edits_wait_for_a_multi_tick_edit_and_reads_do_not(self):
         replies = self.start("create_locator", time=8.0, name="A")
         self.assertFalse(self.script._may_start({"type": "create_locator"}))
         self.assertFalse(self.script._may_start({"type": "set_tempo"}))
         self.assertTrue(self.script._may_start({"type": "get_locators"}))
-        for _ in range(20):
-            self.live.tick()
+        self.tick(20)
         self.assertEqual(replies[0]["result"]["name"], "A")
         self.assertTrue(self.script._may_start({"type": "create_locator"}))
 
@@ -241,8 +258,7 @@ class JobTests(unittest.TestCase):
 
         self.live.song.set_or_delete_cue = refuse
         replies = self.start("delete_locator", index=0)
-        for _ in range(20):
-            self.live.tick()
+        self.tick(20)
         self.assertEqual(replies, [{"status": "error", "message": "Live said no"}])
         self.assertEqual(self.live.song.clip_trigger_quantization, 4)
         self.assertTrue(self.script._may_start({"type": "set_tempo"}))

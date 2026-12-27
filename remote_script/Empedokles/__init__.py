@@ -455,6 +455,7 @@ class Empedokles(ControlSurface):
         self.show_message("Empedokles %s: %s" % (SCRIPT_VERSION, status))
 
     def update_display(self):
+        self._release_finished_edit()
         super().update_display()  # runs the deferred steps, whose replies go out below
         if self._server:
             self._server.poll()
@@ -475,8 +476,17 @@ class Empedokles(ControlSurface):
     _job = None
     _exclusive = None
 
+    def _release_finished_edit(self):
+        """Let edits start again, a tick after the last multi-tick edit ended.
+
+        Its final playhead move only lands on the next tick; an edit starting
+        before then would record the wrong position to return to.
+        """
+        if self._exclusive is not None and self._exclusive.done:
+            self._exclusive = None
+
     def _may_start(self, command):
-        if self._exclusive is None or self._exclusive.done:
+        if self._exclusive is None:
             return True
         return self._is_read(command.get("type"))
 
