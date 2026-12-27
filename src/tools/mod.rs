@@ -203,6 +203,26 @@ mod tests {
     }
 
     #[test]
+    fn descriptions_only_name_tools_that_exist() {
+        let tools = all();
+        let names: HashSet<&str> = tools.iter().map(|d| d.name).collect();
+        let verbs: HashSet<&str> = names.iter().filter_map(|n| n.split('_').next()).collect();
+        for def in &tools {
+            let args: HashSet<&str> = def.args.iter().map(|a| a.name).collect();
+            for quoted in def.description.split('`').skip(1).step_by(2) {
+                let is_tool_like = quoted.contains('_')
+                    && quoted.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+                    && verbs.contains(quoted.split('_').next().unwrap());
+                assert!(
+                    !is_tool_like || names.contains(quoted) || args.contains(quoted),
+                    "`{}` points at `{quoted}`, which does not exist",
+                    def.name
+                );
+            }
+        }
+    }
+
+    #[test]
     fn selecting_groups_always_keeps_meta() {
         let names: HashSet<&str> = selected(Some("song")).iter().map(|d| d.name).collect();
         assert!(names.contains("set_tempo"));

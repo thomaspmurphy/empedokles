@@ -467,6 +467,7 @@ fn to_mcp_tool(def: &ToolDef) -> Tool {
         ToolAnnotations::new()
             .read_only(def.read_only)
             .destructive(def.destructive)
+            .idempotent(def.read_only || def.name.starts_with("set_"))
             // Every tool reaches out to a separate application we do not control.
             .open_world(true),
     )

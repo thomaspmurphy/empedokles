@@ -8,8 +8,10 @@ pub fn tools() -> Vec<ToolDef> {
         ToolDef::new(
             "get_tracks",
             "get_tracks",
-            "List every track (regular, return and master) with its index, name, colour, \
-             type, mixer state and arm/mute/solo flags.",
+            "List every track (regular, return and master) with its index, name, colour, type, \
+             mixer levels, sends and arm, mute and solo state. Use it to find the `track_index` \
+             other tools need. `get_session_info` is cheaper when names are enough, and \
+             `get_track_info` also covers one track's clips.",
         )
         .read_only()
         .opt_bool("include_devices", "Include each track's device chain.")
@@ -20,8 +22,10 @@ pub fn tools() -> Vec<ToolDef> {
         ToolDef::new(
             "get_track_info",
             "get_track_info",
-            "Everything about one track: mixer values, routing, devices, Session clip slots and \
-             Arrangement clips.",
+            "Read one track in full: mixer levels and sends, devices, Session clip slots and \
+             Arrangement clips, with the indices needed to address them. Use `get_tracks` to \
+             compare all tracks, `get_track_routing` for inputs and outputs, and \
+             `get_device_parameters` for a device's settings.",
         )
         .read_only()
         .track_ref(),
@@ -29,7 +33,10 @@ pub fn tools() -> Vec<ToolDef> {
         ToolDef::new(
             "create_midi_track",
             "create_midi_track",
-            "Add a MIDI track, for instruments and MIDI clips.",
+            "Add a MIDI track, for instruments and MIDI clips. Inserting it anywhere but the end \
+             raises the index of every track after it, so re-read `get_tracks` before reusing old \
+             indices. It makes no sound until you add an instrument with `load_device`. Use \
+             `create_audio_track` for samples and recordings.",
         )
         .opt_int("index", "Where to insert it. -1 appends to the end.")
         .default(json!(-1)),
@@ -37,7 +44,10 @@ pub fn tools() -> Vec<ToolDef> {
         ToolDef::new(
             "create_audio_track",
             "create_audio_track",
-            "Add an audio track, for samples, stems and recorded audio.",
+            "Add an audio track, for samples, stems and recordings. Inserting it anywhere but the \
+             end raises the index of every track after it, so re-read `get_tracks` before reusing \
+             old indices. Put a file on it with `create_audio_clip`. Use `create_midi_track` for \
+             instruments.",
         )
         .opt_int("index", "Where to insert it. -1 appends to the end.")
         .default(json!(-1)),
@@ -45,13 +55,17 @@ pub fn tools() -> Vec<ToolDef> {
         ToolDef::new(
             "create_return_track",
             "create_return_track",
-            "Add a return track, for send effects like reverb and delay shared across tracks.",
+            "Add a return track after the existing ones, for effects such as reverb and delay \
+             shared across tracks. Every track gains a send to it: put an effect on it with \
+             `load_device` (`track_type: \"return\"`), then feed it with `set_track_send`.",
         ),
 
         ToolDef::new(
             "delete_track",
             "delete_track",
-            "Delete a track and everything on it. The master track cannot be deleted.",
+            "Delete a regular or return track with all its clips and devices. The tracks after it \
+             move down one index, so re-read `get_tracks` before deleting another. The master track \
+             cannot be deleted. To silence a track and keep it, mute it with `set_track_mixer`.",
         )
         .destructive()
         .track_ref(),
@@ -59,19 +73,29 @@ pub fn tools() -> Vec<ToolDef> {
         ToolDef::new(
             "duplicate_track",
             "duplicate_track",
-            "Duplicate a track with its devices and clips, inserting the copy to its right.",
+            "Copy a regular track with its devices and clips, inserting the copy to its right and \
+             raising the index of every track after it. Return and master tracks cannot be \
+             duplicated. To copy a single clip use `duplicate_clip`.",
         )
         .track_ref(),
 
-        ToolDef::new("set_track_name", "set_track_name", "Rename a track.")
-            .track_ref()
-            .text("name", "New track name."),
+        ToolDef::new(
+            "set_track_name",
+            "set_track_name",
+            "Rename a track and get back its old and new names. The index stays the same, but from \
+             then on `expect_track_name` must be given the new name. Clip names are separate \
+             (`set_clip_properties`), and a track's colour is set with `set_track_mixer`.",
+        )
+        .track_ref()
+        .text("name", "New track name."),
 
         ToolDef::new(
             "set_track_mixer",
             "set_track_mixer",
-            "Change any combination of a track's mixer and state controls in one call. Omit \
-             anything you do not want to touch.",
+            "Change any combination of a track's volume, pan, mute, solo, arm, monitoring, colour \
+             and crossfader side in one call. Omit anything you do not want to touch, and give \
+             `volume` or `volume_db`, not both. The reply shows the level as Live displays it. \
+             Sends are set with `set_track_send`.",
         )
         .track_ref()
         .opt_num(
@@ -97,7 +121,10 @@ pub fn tools() -> Vec<ToolDef> {
         ToolDef::new(
             "set_track_send",
             "set_track_send",
-            "Set how much of a track is sent to a return track.",
+            "Set how much of one track feeds a return track, such as a shared reverb. Give `value` \
+             or `value_db`; decibels are matched against Live's own display, and the reply shows \
+             the level reached. A send exists only if its return track does: add one with \
+             `create_return_track`.",
         )
         .track_ref()
         .int("send_index", "0-based index of the return track: 0 is Send A, 1 is Send B.")

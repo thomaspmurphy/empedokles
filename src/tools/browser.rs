@@ -49,8 +49,10 @@ pub fn tools() -> Vec<ToolDef> {
         ToolDef::new(
             "get_browser_items_at_path",
             "get_browser_items_at_path",
-            "List what sits at one path in Live's browser, with each item's URI and whether it \
-             can be loaded.",
+            "List one folder of Live's browser, without descending further, giving each item's URI \
+             for `load_device` and whether it can be loaded. If part of the path does not exist the \
+             error lists what does. Use `search_browser` when you know a name but not where it \
+             lives.",
         )
         .read_only()
         .text("path", "Browser path such as \"instruments/Wavetable\" or \"drums/Drum Rack\"."),
@@ -68,7 +70,10 @@ pub fn tools() -> Vec<ToolDef> {
         ToolDef::new(
             "load_drum_kit",
             "load_drum_kit",
-            "Load a Drum Rack onto a track and fill it with a kit in one step.",
+            "Load a Drum Rack onto a track, then the first loadable item in the browser folder at \
+             `kit_path`. To choose a particular kit, find it with `search_browser` and load it with \
+             `load_device` instead. If the folder holds nothing loadable the call fails with the \
+             rack already on the track.",
         )
         .track_ref()
         .text("rack_uri", "URI of the Drum Rack to load.")

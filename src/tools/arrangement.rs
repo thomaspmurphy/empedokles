@@ -78,7 +78,10 @@ pub fn tools() -> Vec<ToolDef> {
         ToolDef::new(
             "delete_arrangement_clip",
             "delete_arrangement_clip",
-            "Delete one clip from a track's Arrangement timeline.",
+            "Delete one clip from a track's Arrangement timeline. Later clips stay where they are \
+             in time, but their `clip_index` drops by one, so re-read `get_arrangement_clips` \
+             before deleting another. Use `clear_arrangement` to delete a range or a whole track, \
+             and `delete_clip` for Session clips.",
         )
         .destructive()
         .track_ref()
@@ -181,8 +184,8 @@ pub fn tools() -> Vec<ToolDef> {
              happens once the playhead is on it, so a miss deletes nothing. Not available in \
              `batch`.",
         )
-            .destructive()
-            .int("index", "0-based index, as listed by `get_locators`."),
+        .destructive()
+        .int("index", "0-based index, as listed by `get_locators`."),
 
         ToolDef::new(
             "clear_locators",
@@ -197,7 +200,10 @@ pub fn tools() -> Vec<ToolDef> {
         ToolDef::new(
             "jump_to_locator",
             "jump_to_locator",
-            "Move the playhead to a locator.",
+            "Move the playhead to a locator from `get_locators`, for example to audition a section. \
+             While the transport is playing the jump waits for the launch quantization; when \
+             stopped it does not start playback. Use `set_song_time` for a position that has no \
+             locator.",
         )
         .int("index", "0-based index, as listed by `get_locators`."),
     ]

@@ -65,21 +65,32 @@ pub fn tools() -> Vec<ToolDef> {
         ToolDef::new(
             "set_device_enabled",
             "set_device_enabled",
-            "Switch a device on or off, as its power button does.",
+            "Switch a device on or off, as its power button does, keeping its settings. Use it to \
+             compare a sound with and without an effect. Switching off an instrument silences its \
+             track. To remove a device for good use `delete_device`.",
         )
         .device_ref()
         .boolean("enabled", "Whether the device is active."),
 
-        ToolDef::new("delete_device", "delete_device", "Remove a device from a track's chain.")
-            .destructive()
-            .device_ref(),
+        ToolDef::new(
+            "delete_device",
+            "delete_device",
+            "Remove a device from a track's chain, losing its settings. The devices after it move \
+             down one index, so re-read `get_devices` before deleting another. Devices nested in a \
+             rack cannot be deleted through Live's API: switch those off with `set_device_enabled`, \
+             which is also the way to bypass a device you may want back.",
+        )
+        .destructive()
+        .track_ref()
+        .int("device_index", "0-based index into the track's device chain."),
 
         ToolDef::new(
             "get_rack_chains",
             "get_rack_chains",
-            "Inspect an Instrument, Drum, Audio Effect or MIDI Effect Rack: its macro controls \
-             and their names, and each chain with its mixer state, key and velocity zones, and \
-             devices. Drum racks also report which note each pad sits on.",
+            "Read inside an Instrument, Drum, Audio Effect or MIDI Effect Rack: its macro controls \
+             with their values, and each chain's mixer state and devices. Drum racks also report \
+             the note of each filled pad. The chain and device indices are what `chain_path` takes. \
+             Fails on a device that is not a rack, which `get_devices` tells you.",
         )
         .read_only()
         .device_ref(),
