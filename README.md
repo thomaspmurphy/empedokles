@@ -4,6 +4,8 @@ An MCP server for Ableton Live. Ask Claude, Cursor or another MCP client to read
 and edit the set you have open: tracks, clips, MIDI notes, devices, automation
 and the Arrangement.
 
+[![empedokles on Glama](https://glama.ai/mcp/servers/thomaspmurphy/empedokles/badges/score.svg)](https://glama.ai/mcp/servers/thomaspmurphy/empedokles)
+
 ## Install
 
 You need Live 11 or newer. It is tested on Live 12.
