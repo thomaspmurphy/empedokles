@@ -12,18 +12,32 @@ pub fn tools() -> Vec<ToolDef> {
         )
         .read_only(),
 
-        ToolDef::new("create_scene", "create_scene", "Insert an empty scene.")
-            .opt_int("index", "Where to insert it. -1 appends to the end.")
-            .default(json!(-1)),
+        ToolDef::new(
+            "create_scene",
+            "create_scene",
+            "Insert an empty scene, a new row of clip slots across every track. Scenes below it \
+             move down, and their clip slot indices with them. Use `duplicate_scene` to start from \
+             an existing row, or `capture_and_insert_scene` to keep what is playing now.",
+        )
+        .opt_int("index", "Where to insert it. -1 appends to the end.")
+        .default(json!(-1)),
 
-        ToolDef::new("delete_scene", "delete_scene", "Delete a scene and every clip in it.")
-            .destructive()
-            .int("index", "0-based scene index."),
+        ToolDef::new(
+            "delete_scene",
+            "delete_scene",
+            "Delete a scene and the clips in it on every track. Scenes below it move up one index, \
+             so re-read `get_scenes` before deleting another. Use `delete_clip` to empty one slot \
+             and keep the row.",
+        )
+        .destructive()
+        .int("index", "0-based scene index."),
 
         ToolDef::new(
             "duplicate_scene",
             "duplicate_scene",
-            "Duplicate a scene and its clips, inserting the copy directly below.",
+            "Copy a scene with all its clips and insert the copy directly below, moving later \
+             scenes down one index. The usual way to build a variation of a section. Use \
+             `duplicate_clip` to copy a single clip, or `create_scene` for an empty row.",
         )
         .int("index", "0-based scene index."),
 
@@ -35,14 +49,23 @@ pub fn tools() -> Vec<ToolDef> {
              combination of clips.",
         ),
 
-        ToolDef::new("fire_scene", "fire_scene", "Launch a scene, starting every clip in it.")
-            .int("index", "0-based scene index."),
+        ToolDef::new(
+            "fire_scene",
+            "fire_scene",
+            "Launch a scene: every clip in it starts together at the next launch quantization \
+             point, along with the transport if it was stopped. A tempo or time signature enabled \
+             on the scene is applied to the set. Use `fire_clip` to change one track and leave the \
+             others playing.",
+        )
+        .int("index", "0-based scene index."),
 
         ToolDef::new(
             "set_scene_properties",
             "set_scene_properties",
-            "Rename, recolour, or give a scene its own tempo and time signature. Omit anything \
-             you do not want to change.",
+            "Rename or recolour a scene, or give it its own tempo and time signature. Those two \
+             apply only when the scene is launched and only while their `is_..._enabled` switch is \
+             on. Omit anything you do not want to change. For the set's current tempo use \
+             `set_tempo`.",
         )
         .int("index", "0-based scene index.")
         .opt_text("name", "New scene name. An empty string clears it.")

@@ -33,22 +33,40 @@ pub fn tools() -> Vec<ToolDef> {
         .opt_bool("include_params", "Include every device's parameter values.")
         .default(json!(false)),
 
-        ToolDef::new("set_tempo", "set_tempo", "Set the tempo of the Live set.")
-            .num("tempo", "Beats per minute, 20.0 to 999.0."),
+        ToolDef::new(
+            "set_tempo",
+            "set_tempo",
+            "Set the tempo of the whole Live set. It takes effect immediately, even during \
+             playback, and warped audio stretches to follow. Values outside 20 to 999 BPM are \
+             rejected. A scene with its own tempo changes it again when launched: edit that with \
+             `set_scene_properties`.",
+        )
+        .num("tempo", "Beats per minute, 20.0 to 999.0."),
 
         ToolDef::new(
             "tap_tempo",
             "tap_tempo",
-            "Tap Live's tempo control once. Repeated taps set the tempo from their spacing.",
+            "Tap Live's tempo control once. Repeated taps set the tempo from their spacing, so the \
+             result depends on how quickly your calls arrive. When you know the BPM, use \
+             `set_tempo` instead.",
         ),
 
         ToolDef::new(
             "start_playback",
             "start_playback",
-            "Start the transport from the current playhead position.",
+            "Start the transport from the Arrangement's start marker, as Live's Play button does. \
+             Use `continue_playback` to resume where it last stopped, `fire_clip` or `fire_scene` \
+             to launch Session material, and `start_arrangement_recording` to record.",
         ),
 
-        ToolDef::new("stop_playback", "stop_playback", "Stop the transport."),
+        ToolDef::new(
+            "stop_playback",
+            "stop_playback",
+            "Stop the transport, which halts the Arrangement and Session clips together. \
+             `continue_playback` resumes from the same spot; `start_playback` goes from the start \
+             marker. To silence clips while the transport keeps running use `stop_clip` or \
+             `stop_all_clips`, and to end a take use `stop_arrangement_recording`.",
+        ),
 
         ToolDef::new(
             "continue_playback",
@@ -67,14 +85,19 @@ pub fn tools() -> Vec<ToolDef> {
         ToolDef::new(
             "set_song_time",
             "set_current_song_time",
-            "Move the Arrangement playhead.",
+            "Move the Arrangement playhead to a position in beats. A playing transport jumps there \
+             and carries on; a stopped one stays stopped, so follow with `continue_playback` to \
+             hear it. Negative times are treated as 0.0. Use `jump_to_locator` to go to a named \
+             section.",
         )
         .num("time", "Position in beats from the start of the Arrangement; 0.0 is the start."),
 
         ToolDef::new(
             "set_loop_region",
             "set_loop_region",
-            "Set the Arrangement loop brace. Beats, not bars: in 4/4, bar 5 begins at beat 16.",
+            "Set the Arrangement loop brace: its start, its length and whether it is on. Omit any \
+             of them to leave it alone. Beats, not bars: in 4/4, bar 5 begins at beat 16. The \
+             playhead does not move, and loops inside clips are separate (`set_clip_properties`).",
         )
         .opt_num("start", "Loop start, in beats from the start of the Arrangement.")
         .opt_num("length", "Loop length in beats.")
@@ -83,7 +106,10 @@ pub fn tools() -> Vec<ToolDef> {
         ToolDef::new(
             "set_time_signature",
             "set_time_signature",
-            "Set the time signature of the Live set.",
+            "Set the time signature of the whole Live set, which moves the bar lines. Clips and \
+             notes keep their positions in beats, so existing material may no longer line up with \
+             the bars. Clips and scenes have signatures of their own: use `set_clip_properties` or \
+             `set_scene_properties` for those.",
         )
         .int("numerator", "Beats per bar, 1 to 99. The 4 in 4/4.")
         .int("denominator", "Note value that gets the beat: 1, 2, 4, 8, 16, 32 or 64. The lower 4 in 4/4."),
@@ -91,8 +117,11 @@ pub fn tools() -> Vec<ToolDef> {
         ToolDef::new(
             "set_transport_options",
             "set_transport_options",
-            "Change any combination of the transport and recording switches in one call. Omit \
-             anything you do not want to touch.",
+            "Change the set-wide switches around playback: metronome, recording and overdub, punch \
+             in and out, launch and record quantization, groove and view following. Set any \
+             combination in one call and omit what you do not want to touch. It does not start or \
+             stop anything playing (`start_playback`, `stop_playback`) or change the tempo \
+             (`set_tempo`).",
         )
         .opt_bool("metronome", "Click on or off.")
         .opt_bool(
@@ -121,19 +150,30 @@ pub fn tools() -> Vec<ToolDef> {
         )
         .destructive(),
 
-        ToolDef::new("redo", "redo", "Redo the last undone change in Live."),
+        ToolDef::new(
+            "redo",
+            "redo",
+            "Redo the last change that was undone in Live, one step per call. The history is shared \
+             with the user, so it may be their change and not yours. Fails when there is nothing to \
+             redo, which includes any new edit made since the `undo`.",
+        ),
 
         ToolDef::new(
             "capture_midi",
             "capture_midi",
-            "Capture recently played MIDI into a clip, as Live's Capture button does.",
+            "Turn MIDI the user has just played into a clip, as Live's Capture button does, for \
+             when they liked something but were not recording. Live chooses where the clip goes, so \
+             look for it with `get_track_info`. To keep the combination of clips now playing, use \
+             `capture_and_insert_scene`.",
         ),
 
         ToolDef::new(
             "set_scale",
             "set_scale",
-            "Set the set's root note and scale (Live 12). This drives Live's scale-aware \
-             editing and the pitch names shown in clips.",
+            "Set the set's root note and scale (Live 12), which drives scale-aware editing and the \
+             pitch names shown in clips. Existing notes do not move: use `transpose_notes` for \
+             that, or `analyze_harmony` first to find out which key the music is in. Omit anything \
+             you do not want to change.",
         )
         .opt_int("root_note", "0 to 11, where 0 is C and 11 is B.")
         .opt_text(
@@ -143,9 +183,16 @@ pub fn tools() -> Vec<ToolDef> {
         )
         .opt_bool("scale_mode", "Whether scale highlighting is active."),
 
-        ToolDef::new("set_view", "set_view", "Bring a part of Live's interface to the front.")
-            .text("view", "Which view to show.")
-            .choices(&["session", "arrangement", "detail_clip", "detail_device", "browser"]),
+        ToolDef::new(
+            "set_view",
+            "set_view",
+            "Bring a part of Live's interface to the front so the user can see it. Only the screen \
+             changes, never the set or playback, and no other tool needs it first. `detail_clip` \
+             and `detail_device` open the lower panel if it is closed. Use `set_selection` to \
+             choose which track, clip or device is shown.",
+        )
+        .text("view", "Which view to show.")
+        .choices(&["session", "arrangement", "detail_clip", "detail_device", "browser"]),
 
         ToolDef::new(
             "set_selection",

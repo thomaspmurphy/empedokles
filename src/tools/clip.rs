@@ -12,8 +12,10 @@ pub fn tools() -> Vec<ToolDef> {
         ToolDef::new(
             "get_clip",
             "get_clip",
-            "Everything about one clip: name, colour, length, loop and marker positions, launch \
-             settings, follow actions, and, for audio clips, warp mode, gain and pitch.",
+            "Read one clip's settings: name, colour, length, loop and marker positions, launch \
+             settings, follow actions and, for audio clips, warp mode, gain and pitch. The contents \
+             are read separately, with `get_clip_notes` and `get_clip_envelope`. Find clip indices \
+             with `get_track_info`.",
         )
         .read_only()
         .clip_ref(),
@@ -32,8 +34,9 @@ pub fn tools() -> Vec<ToolDef> {
         ToolDef::new(
             "create_audio_clip",
             "create_audio_clip",
-            "Import an audio file into a Session clip slot on an audio track. Requires Live \
-             12.0.5 or newer.",
+            "Import an audio file into an empty Session slot on an audio track; the reply gives its \
+             length in beats. An occupied slot or a MIDI track is an error. Requires Live 12.0.5 or \
+             newer. To place the file on the timeline use `create_arrangement_audio_clip`.",
         )
         .track_ref()
         .int("clip_index", "0-based clip slot index. The slot must be empty.")
@@ -42,8 +45,10 @@ pub fn tools() -> Vec<ToolDef> {
         ToolDef::new(
             "delete_clip",
             "delete_clip",
-            "Delete a clip, freeing its slot or its place in the Arrangement. Take lane clips \
-             may not be deletable: Live 12.4's API offers no way to, and the error says so.",
+            "Delete one clip, freeing its slot or its place in the Arrangement. To silence a clip \
+             and keep it, set `muted` with `set_clip_properties`; to delete Arrangement clips by \
+             range use `clear_arrangement`. Take lane clips may not be deletable: Live 12.4's API \
+             offers no way to, and the error says so.",
         )
         .destructive()
         .clip_ref(),
@@ -51,9 +56,13 @@ pub fn tools() -> Vec<ToolDef> {
         ToolDef::new(
             "duplicate_clip",
             "duplicate_clip",
-            "Copy a Session clip into another slot, on the same track or a different one.",
+            "Copy a Session clip into an empty slot, on the same track or another. An occupied \
+             destination is an error, so nothing is ever overwritten. Use \
+             `duplicate_clip_to_arrangement` to place a clip on the timeline, or `duplicate_scene` \
+             to copy a whole row.",
         )
-        .clip_ref()
+        .track_ref()
+        .int("clip_index", "0-based slot index of the clip to copy.")
         .opt_int("target_track_index", "Destination track. Defaults to the source track.")
         .opt_text(
             "expect_target_track_name",
@@ -61,9 +70,22 @@ pub fn tools() -> Vec<ToolDef> {
         )
         .int("target_clip_index", "Destination clip slot, which must be empty."),
 
-        ToolDef::new("fire_clip", "fire_clip", "Launch a clip.").clip_ref(),
+        ToolDef::new(
+            "fire_clip",
+            "fire_clip",
+            "Launch one Session clip, starting the transport if it is stopped. It begins at the \
+             next launch quantization point, not instantly, and takes over from whatever was \
+             playing on its track. Use `fire_scene` to start a whole row together. Arrangement \
+             clips are not launched: play those with `set_song_time` and `start_playback`.",
+        ).clip_ref(),
 
-        ToolDef::new("stop_clip", "stop_clip", "Stop a playing clip.").clip_ref(),
+        ToolDef::new(
+            "stop_clip",
+            "stop_clip",
+            "Stop one Session clip if it is playing, leaving it in its slot. The transport and the \
+             other tracks carry on. Use `stop_all_clips` to stop every clip, or `stop_playback` to \
+             stop the transport itself.",
+        ).clip_ref(),
 
         ToolDef::new(
             "set_clip_properties",
@@ -114,8 +136,9 @@ pub fn tools() -> Vec<ToolDef> {
         ToolDef::new(
             "quantize_clip",
             "quantize_clip",
-            "Snap a clip's contents to a grid. On MIDI clips this moves notes; on warped audio \
-             clips it moves warp markers.",
+            "Snap a clip's timing to a grid, in place: MIDI clips have their notes moved, warped \
+             audio clips their warp markers. It affects the whole clip, so use `modify_notes` to \
+             move only some notes. Lower `amount` to tighten the timing without losing the feel.",
         )
         .clip_ref()
         .opt_text("grid", "Grid to quantize to.")
@@ -131,7 +154,10 @@ pub fn tools() -> Vec<ToolDef> {
         ToolDef::new(
             "crop_clip",
             "crop_clip",
-            "Discard everything outside the clip's loop brace, permanently.",
+            "Discard everything in a clip outside its loop or, if it does not loop, outside its \
+             start and end markers. The material is removed from the clip, not hidden. To play less \
+             of a clip without losing the rest, move its loop or markers with \
+             `set_clip_properties`.",
         )
         .destructive()
         .clip_ref(),
