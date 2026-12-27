@@ -383,10 +383,30 @@ impl AbletonServer {
         }
 
         match self.live.send(tool.command, params).await {
-            Ok(result) => CallToolResult::success(vec![ContentBlock::text(render(&result))]),
+            Ok(result) => {
+                let mut reply = CallToolResult::success(vec![ContentBlock::text(render(&result))]);
+                if has_failures(&result) {
+                    reply.is_error = Some(true);
+                }
+                reply
+            }
             Err(e) => tool_error(e),
         }
     }
+}
+
+/// Whether a reply reports entries or batch steps that did not work: a
+/// `failed` count or list, at the top or in any step's own result.
+fn has_failures(result: &Value) -> bool {
+    let here = match result.get("failed") {
+        Some(Value::Number(n)) => n.as_u64() != Some(0),
+        Some(Value::Array(entries)) => !entries.is_empty(),
+        _ => false,
+    };
+    here || result
+        .get("results")
+        .and_then(Value::as_array)
+        .is_some_and(|steps| steps.iter().filter_map(|s| s.get("result")).any(has_failures))
 }
 
 fn expand_home(path: &str) -> String {
@@ -510,6 +530,18 @@ mod tests {
         assert_eq!(commands[0]["params"]["tempo"], 128.0);
         assert_eq!(commands[1]["type"], "create_midi_track");
         assert!(params.get("steps").is_none());
+    }
+
+    #[test]
+    fn partial_failures_are_flagged_as_errors() {
+        assert!(has_failures(&json!({ "applied": [], "failed": [{ "at": 0 }] })));
+        assert!(has_failures(&json!({ "ran": 1, "failed": 1, "results": [] })));
+        assert!(has_failures(&json!({
+            "failed": 0,
+            "results": [{ "result": { "applied": [], "failed": [{ "at": 0 }] } }],
+        })));
+        assert!(!has_failures(&json!({ "failed": 0, "results": [{ "result": { "failed": [] } }] })));
+        assert!(!has_failures(&json!({ "tempo": 120 })));
     }
 
     #[test]

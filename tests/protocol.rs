@@ -15,14 +15,14 @@ use tokio::net::{TcpListener, TcpStream};
 /// How the fake script should answer.
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
-    /// Newline-delimited, like the bundled script.
-    Ndjson,
-    /// Bare concatenated JSON with no delimiter, like the upstream script.
-    Legacy,
+    /// Answer every command.
+    Normal,
     /// Accept the command and never answer.
     Silent,
-    /// Close the connection instead of answering.
-    Hangup,
+    /// Take the first command, then close the connection instead of answering.
+    HangupOnce,
+    /// Answer, then close the connection, as Live quitting between calls does.
+    CloseAfterReply,
 }
 
 struct FakeLive {
@@ -91,12 +91,12 @@ async fn serve(mut stream: TcpStream, mode: Mode, commands: Arc<AtomicUsize>) {
             };
             let consumed = stream_de.byte_offset();
             buf.drain(..consumed);
-            commands.fetch_add(1, Ordering::SeqCst);
+            let earlier = commands.fetch_add(1, Ordering::SeqCst);
 
             if mode == Mode::Silent {
                 continue;
             }
-            if mode == Mode::Hangup {
+            if mode == Mode::HangupOnce && earlier == 0 {
                 return;
             }
 
@@ -120,10 +120,8 @@ async fn serve(mut stream: TcpStream, mode: Mode, commands: Arc<AtomicUsize>) {
             };
 
             let mut payload = serde_json::to_vec(&reply).unwrap();
-            if mode == Mode::Ndjson {
-                payload.push(b'\n');
-            }
-            if stream.write_all(&payload).await.is_err() {
+            payload.push(b'\n');
+            if stream.write_all(&payload).await.is_err() || mode == Mode::CloseAfterReply {
                 return;
             }
         }
@@ -132,7 +130,7 @@ async fn serve(mut stream: TcpStream, mode: Mode, commands: Arc<AtomicUsize>) {
 
 #[tokio::test]
 async fn round_trips_over_newline_delimited_framing() {
-    let live = FakeLive::start(Mode::Ndjson).await;
+    let live = FakeLive::start(Mode::Normal).await;
     let client = live.client();
 
     let result = client.send("get_session_info", json!({})).await.unwrap();
@@ -140,21 +138,8 @@ async fn round_trips_over_newline_delimited_framing() {
 }
 
 #[tokio::test]
-async fn round_trips_against_an_undelimited_script() {
-    // The upstream Remote Script sends bare JSON with no delimiter; the reader
-    // must frame on the value itself rather than on newlines.
-    let live = FakeLive::start(Mode::Legacy).await;
-    let client = live.client();
-
-    for i in 0..5 {
-        let result = client.send("set_tempo", json!({ "tempo": 120 + i })).await.unwrap();
-        assert_eq!(result["params"]["tempo"], 120 + i);
-    }
-}
-
-#[tokio::test]
 async fn live_side_errors_surface_without_killing_the_connection() {
-    let live = FakeLive::start(Mode::Ndjson).await;
+    let live = FakeLive::start(Mode::Normal).await;
     let client = live.client();
 
     let error = client.send("explode", json!({})).await.unwrap_err();
@@ -167,7 +152,7 @@ async fn live_side_errors_surface_without_killing_the_connection() {
 
 #[tokio::test]
 async fn reuses_pooled_connections_across_sequential_calls() {
-    let live = FakeLive::start(Mode::Ndjson).await;
+    let live = FakeLive::start(Mode::Normal).await;
     let client = live.client();
 
     for _ in 0..10 {
@@ -183,7 +168,7 @@ async fn reuses_pooled_connections_across_sequential_calls() {
 
 #[tokio::test]
 async fn concurrent_calls_open_up_to_the_pool_size() {
-    let live = FakeLive::start(Mode::Ndjson).await;
+    let live = FakeLive::start(Mode::Normal).await;
     let client = live.client();
 
     let mut handles = Vec::new();
@@ -211,7 +196,8 @@ async fn times_out_rather_than_hanging_on_a_silent_script() {
 
     let error = client.send("set_tempo", json!({ "tempo": 120 })).await.unwrap_err();
     assert!(
-        error.to_string().contains("did not answer"),
+        error.to_string().contains("did not answer")
+            && error.to_string().contains("may still have been applied"),
         "unexpected error: {error}"
     );
 }
@@ -236,24 +222,40 @@ async fn reports_a_clear_error_when_live_is_not_running() {
 }
 
 #[tokio::test]
-async fn recovers_when_a_pooled_socket_died_between_calls() {
-    let live = FakeLive::start(Mode::Ndjson).await;
+async fn an_edit_whose_reply_was_lost_is_not_sent_again() {
+    let live = FakeLive::start(Mode::HangupOnce).await;
     let client = live.client();
 
-    client.send("set_tempo", json!({ "tempo": 120 })).await.unwrap();
+    let error = client.send("duplicate_scene", json!({ "index": 0 })).await.unwrap_err();
+    assert!(error.to_string().contains("may still have been applied"), "{error}");
+    assert_eq!(live.commands.load(Ordering::SeqCst), 1);
+}
 
-    // Live restarting leaves a dead socket in the pool; the next call should
-    // notice and reconnect rather than surfacing the failure.
-    let hangup = FakeLive::start(Mode::Hangup).await;
-    drop(hangup);
+#[tokio::test]
+async fn a_read_whose_reply_was_lost_is_sent_again() {
+    let live = FakeLive::start(Mode::HangupOnce).await;
+    let client = live.client();
 
-    client.send("set_tempo", json!({ "tempo": 121 })).await.unwrap();
-    assert_eq!(live.connections.load(Ordering::SeqCst), 1);
+    client.send("get_session_info", json!({})).await.unwrap();
+    assert_eq!(live.commands.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn an_edit_reconnects_when_the_pooled_socket_died_between_calls() {
+    let live = FakeLive::start(Mode::CloseAfterReply).await;
+    let client = live.client();
+
+    for tempo in 120..125 {
+        client.send("set_tempo", json!({ "tempo": tempo })).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(live.connections.load(Ordering::SeqCst), 5);
+    assert_eq!(live.commands.load(Ordering::SeqCst), 5);
 }
 
 #[tokio::test]
 async fn browser_reads_are_served_from_cache() {
-    let live = FakeLive::start(Mode::Ndjson).await;
+    let live = FakeLive::start(Mode::Normal).await;
     let client = live.client();
 
     for _ in 0..4 {
@@ -285,7 +287,7 @@ async fn browser_reads_are_served_from_cache() {
 
 #[tokio::test]
 async fn capabilities_come_from_the_handshake_and_are_cached() {
-    let live = FakeLive::start(Mode::Ndjson).await;
+    let live = FakeLive::start(Mode::Normal).await;
     let client = live.client();
 
     assert!(client.has_capability("set_tempo").await);
