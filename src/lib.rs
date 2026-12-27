@@ -12,6 +12,7 @@ pub mod install;
 pub mod live;
 pub mod lom;
 pub mod mcp;
+pub mod setup;
 pub mod tools;
 
 pub use config::Config;

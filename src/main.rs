@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -6,7 +7,7 @@ use clap::{Parser, Subcommand};
 use rmcp::ServiceExt;
 use rmcp::transport::stdio;
 
-use empedokles::{AbletonServer, Config, LiveClient, ToolRegistry, install, tools};
+use empedokles::{AbletonServer, Config, LiveClient, ToolRegistry, install, setup, tools};
 
 #[derive(Parser)]
 #[command(
@@ -24,7 +25,18 @@ enum Command {
     /// Serve MCP over stdio. This is what an MCP client runs. (Default.)
     Serve,
 
-    /// Install the bundled Remote Script into Ableton's User Library.
+    /// Install the Remote Script and add empedokles to your MCP clients.
+    Setup {
+        /// Add it to every client found, without asking.
+        #[arg(long, short)]
+        yes: bool,
+
+        /// Path to the User Library, if it cannot be found automatically.
+        #[arg(long)]
+        user_library: Option<PathBuf>,
+    },
+
+    /// Install only the bundled Remote Script into Ableton's User Library.
     Install {
         /// Path to the User Library, if it cannot be found automatically.
         #[arg(long)]
@@ -62,7 +74,12 @@ fn main() -> Result<()> {
     match cli.command.unwrap_or(Command::Serve) {
         Command::Serve => runtime()?.block_on(serve(registry())),
         Command::Doctor => runtime()?.block_on(doctor(registry())),
-        Command::Install { user_library } => run_install(user_library.as_deref()),
+        Command::Setup { yes, user_library } => run_setup(yes, user_library.as_deref()),
+        Command::Install { user_library } => {
+            install_script(user_library.as_deref())?;
+            println!("\n{}", install::NEXT_STEPS);
+            Ok(())
+        }
         Command::Tools { schema } => list_tools(&registry(), schema),
     }
 }
@@ -161,7 +178,46 @@ async fn doctor(tools: Arc<ToolRegistry>) -> Result<()> {
     Ok(())
 }
 
-fn run_install(user_library: Option<&std::path::Path>) -> Result<()> {
+fn run_setup(yes: bool, user_library: Option<&Path>) -> Result<()> {
+    install_script(user_library)?;
+    println!();
+
+    let home = dirs::home_dir().context("could not find your home folder")?;
+    let config = dirs::config_dir().context("could not find your settings folder")?;
+    let server = std::env::current_exe().context("could not find this program's own path")?;
+    let can_ask = std::io::stdin().is_terminal();
+
+    let clients = setup::find_clients(&home, &config);
+    if clients.is_empty() {
+        println!("No MCP client found. Set yours to run: {} serve", server.display());
+    }
+    for client in clients {
+        if client.is_configured() {
+            println!("{}: already set up", client.name);
+        } else if yes || (can_ask && confirm(&format!("Add empedokles to {}?", client.name))?) {
+            match client.add(&server) {
+                Ok(()) => println!("{}: added, restart it to connect", client.name),
+                Err(e) => println!("{}: not added, {e:#}", client.name),
+            }
+        } else if !can_ask {
+            println!("{}: found, run `empedokles setup --yes` to add empedokles", client.name);
+        }
+    }
+    println!("\n{}", install::NEXT_STEPS);
+    Ok(())
+}
+
+fn confirm(question: &str) -> Result<bool> {
+    print!("{question} [Y/n] ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    if std::io::stdin().read_line(&mut answer)? == 0 {
+        return Ok(false);
+    }
+    Ok(matches!(answer.trim().to_lowercase().as_str(), "" | "y" | "yes"))
+}
+
+fn install_script(user_library: Option<&Path>) -> Result<()> {
     let installed = install::install(user_library)?;
     match &installed.replaced_version {
         Some(old) if old == empedokles::REMOTE_SCRIPT_VERSION => {
@@ -171,11 +227,6 @@ fn run_install(user_library: Option<&std::path::Path>) -> Result<()> {
         None => println!("Installed Remote Script {}.", empedokles::REMOTE_SCRIPT_VERSION),
     }
     println!("  {}", installed.path.display());
-    println!();
-    println!("Now, in Ableton Live:");
-    println!("  1. Restart Live so it picks up the script.");
-    println!("  2. Settings > Tempo & MIDI > Control Surface: choose \"Empedokles\".");
-    println!("  3. Run `empedokles doctor` to confirm the connection.");
     Ok(())
 }
 

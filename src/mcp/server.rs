@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::path::Path;
 use std::sync::Arc;
 
 use rmcp::handler::server::ServerHandler;
@@ -35,6 +36,7 @@ Start with `get_session_info` to see what you are working with.";
 /// Sentinel commands for tools answered locally rather than by Live.
 const LOCAL_LOM: &str = "__local_lom";
 const LOCAL_DEVICE_REFERENCE: &str = "__local_device_reference";
+const LOCAL_INSTALL: &str = "__local_install_remote_script";
 
 /// Analysis tools fetch their own snapshot rather than forwarding arguments.
 fn is_analysis(command: &str) -> bool {
@@ -77,7 +79,7 @@ fn guard_refusal(params: &Value, supported: bool) -> Option<String> {
     let arg = guard_carried(params)?;
     Some(format!(
         "the Remote Script running in Live does not check `{arg}`, so the call was not \
-         sent. Run `empedokles install` and restart Ableton Live to update it, or retry \
+         sent. Call `install_remote_script`, then ask the user to restart Ableton Live, or retry \
          without the guard."
     ))
 }
@@ -253,7 +255,7 @@ impl AbletonServer {
                 if !self.live.has_capability("get_simpler_sample").await {
                     return Err(Error::Live(
                         "the Remote Script running in Live cannot report a Simpler's sample. \
-                         Run `empedokles install` and reload the Remote Script."
+                         Call `install_remote_script`, then ask the user to restart Ableton Live."
                             .to_string(),
                     ));
                 }
@@ -329,6 +331,19 @@ impl AbletonServer {
             return CallToolResult::success(vec![ContentBlock::text(render(&answer))]);
         }
 
+        if tool.command == LOCAL_INSTALL {
+            let library = params.get("user_library").and_then(Value::as_str).map(expand_home);
+            return match crate::install::install(library.as_deref().map(Path::new)) {
+                Ok(installed) => CallToolResult::success(vec![ContentBlock::text(format!(
+                    "Installed Remote Script {} at {}.\n\n{}\n\nThe user has to do these steps.",
+                    crate::REMOTE_SCRIPT_VERSION,
+                    installed.path.display(),
+                    crate::install::NEXT_STEPS,
+                ))]),
+                Err(e) => tool_error(Error::Live(format!("{e:#}"))),
+            };
+        }
+
         if is_analysis(tool.command) {
             return self.run_analysis(tool.command, &params).await;
         }
@@ -354,7 +369,7 @@ impl AbletonServer {
         if !self.live.has_capability(tool.command).await {
             return tool_error(Error::Live(format!(
                 "the Remote Script running in Live does not support `{}`. \
-                 Run `empedokles install` and restart Ableton Live to update it.",
+                 Call `install_remote_script`, then ask the user to restart Ableton Live.",
                 tool.command
             )));
         }
@@ -374,8 +389,8 @@ impl AbletonServer {
                 Ok(true) => {}
                 Ok(false) => {
                     return tool_error(Error::Live(format!(
-                        "the Remote Script running in Live does not understand `{arg}`. Run \
-                         `empedokles install` and reload the Remote Script, or pass a raw value."
+                        "the Remote Script running in Live does not understand `{arg}`. Call \
+                         `install_remote_script` and ask the user to restart Live, or pass a raw value."
                     )));
                 }
                 Err(e) => return tool_error(e),
@@ -571,7 +586,7 @@ mod tests {
         ] });
         for guarded in [&single, &target, &batch] {
             let reason = guard_refusal(guarded, false).expect("should refuse");
-            assert!(reason.contains("empedokles install"), "{reason}");
+            assert!(reason.contains("install_remote_script"), "{reason}");
             assert_eq!(guard_refusal(guarded, true), None);
         }
         assert!(guard_refusal(&target, false).unwrap().contains("expect_target_track_name"));
