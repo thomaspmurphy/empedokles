@@ -203,7 +203,7 @@ track's automation lanes. Two traps:
 **Session clips override the Arrangement.** A track whose Session clip was launched
 keeps ignoring its Arrangement clips after `stop_clip`, until Back to Arrangement is
 pressed. After copying a part to the Arrangement on a track that played from Session,
-call `set_transport_options(back_to_arranger: true)`, or the new part stays silent.
+call `set_transport_options(back_to_arranger: false)`, or the new part stays silent.
 
 ## Destructive changes
 
