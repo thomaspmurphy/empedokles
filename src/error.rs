@@ -32,7 +32,7 @@ impl std::fmt::Display for Applied {
 /// Everything that can go wrong between the MCP server and Ableton Live.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("could not reach Ableton Live at {addr}: {source}. Is Live running with the Empedokles Control Surface selected in Settings > Tempo & MIDI?")]
+    #[error("could not reach Ableton Live at {addr}: {source}. Is Live running with the Empedokles Control Surface selected in Settings > Tempo & MIDI? If it is not in that list, install it with the `install_remote_script` tool or `empedokles setup`.")]
     Connect {
         addr: String,
         #[source]

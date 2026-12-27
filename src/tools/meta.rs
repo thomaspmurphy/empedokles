@@ -13,6 +13,19 @@ pub fn tools() -> Vec<ToolDef> {
         .read_only(),
 
         ToolDef::new(
+            "install_remote_script",
+            "__local_install_remote_script",
+            "Install or update the Empedokles control surface in Ableton's User Library. Use \
+             it when Live cannot be reached because the control surface was never installed, \
+             or when a tool says the running one is too old. Afterwards the user must restart \
+             Live, so make sure their set is saved first.",
+        )
+        .opt_text(
+            "user_library",
+            "Path to the User Library, only if it was not found automatically.",
+        ),
+
+        ToolDef::new(
             "batch",
             "batch",
             "Run several tools as one operation. Every step executes in a single pass on \

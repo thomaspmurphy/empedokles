@@ -12,6 +12,13 @@ use anyhow::{Context, Result, bail};
 /// Live names a Control Surface after its folder.
 pub const SCRIPT_FOLDER: &str = "Empedokles";
 
+/// What the user has to do in Live once the script is in place.
+pub const NEXT_STEPS: &str = "\
+Now, in Ableton Live:
+  1. Restart Live.
+  2. In Settings > Tempo & MIDI, choose Empedokles in a free Control Surface
+     slot. Leave its Input and Output at None.";
+
 /// Where the script was written, and whether it replaced something.
 pub struct Installed {
     pub path: PathBuf,

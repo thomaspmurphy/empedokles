@@ -64,14 +64,15 @@ jobs:
         with:
           path: bundle/server
           merge-multiple: true
-      - name: Pack the bundle and the Remote Script
+      - name: Pack the bundle and name the binaries for the installers
         run: |
           # Artifacts lose their executable bit.
           chmod +x bundle/server/empedokles
           jq --arg v "${GITHUB_REF_NAME#v}" '.version = $v' packaging/manifest.json > bundle/manifest.json
           npx --yes @anthropic-ai/mcpb@2.1.2 pack bundle empedokles.mcpb
-          (cd remote_script && zip ../Empedokles-remote-script.zip Empedokles/__init__.py)
-      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes empedokles.mcpb Empedokles-remote-script.zip
+          cp bundle/server/empedokles empedokles-macos
+          cp bundle/server/empedokles.exe empedokles-windows.exe
+      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes empedokles.mcpb empedokles-macos empedokles-windows.exe
         env:
           GH_TOKEN: ${{ github.token }}
 

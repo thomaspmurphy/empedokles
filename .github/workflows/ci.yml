@@ -23,3 +23,28 @@ jobs:
         if: runner.os == 'Windows'
       - run: python3 remote_script/test_remote_script.py
         if: runner.os != 'Windows'
+      - name: Run the macOS installer against this build
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p "$HOME/Music/Ableton/User Library" "$HOME/.cursor" dist
+          cp target/debug/empedokles dist/empedokles-macos
+          EMPEDOKLES_DOWNLOAD_URL="file://$PWD/dist" sh -s -- --yes < install.sh
+          "$HOME/.local/bin/empedokles" --version
+          test -f "$HOME/Music/Ableton/User Library/Remote Scripts/Empedokles/__init__.py"
+          grep empedokles "$HOME/.cursor/mcp.json"
+      - name: Run the Windows installer against this build, twice
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $library = "$HOME\Documents\Ableton\User Library"
+          New-Item -ItemType Directory -Force $library, dist | Out-Null
+          Copy-Item target\debug\empedokles.exe dist\empedokles-windows.exe
+          $server = Start-Process python -ArgumentList '-m', 'http.server', '8123', '-d', 'dist' -PassThru
+          Start-Sleep 3
+          $env:EMPEDOKLES_DOWNLOAD_URL = 'http://localhost:8123'
+          Get-Content -Raw install.ps1 | Invoke-Expression
+          Get-Content -Raw install.ps1 | Invoke-Expression
+          Stop-Process $server.Id
+          & "$env:LOCALAPPDATA\Programs\empedokles\empedokles.exe" --version
+          if (-not (Test-Path "$library\Remote Scripts\Empedokles\__init__.py")) { throw 'script not installed' }

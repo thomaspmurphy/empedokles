@@ -294,7 +294,7 @@ async fn capabilities_come_from_the_handshake_and_are_cached() {
     assert!(!client.has_capability("set_clip_envelope").await);
     assert_eq!(
         live.commands.load(Ordering::SeqCst),
-        1,
-        "the handshake should happen once"
+        2,
+        "a yes comes from the cache, a no is asked again"
     );
 }

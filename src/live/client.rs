@@ -215,7 +215,7 @@ impl LiveClient {
 
     // ── Handshake ────────────────────────────────────────────────────────────
 
-    /// Ask the Remote Script who it is. Cached for the life of the process.
+    /// Ask the Remote Script who it is. Cached until a check finds it lacking.
     pub async fn script_info(&self) -> Result<Value> {
         if let Some(info) = self.script_info.read().await.clone() {
             return Ok(info);
@@ -230,13 +230,24 @@ impl LiveClient {
     /// Scripts predating the capability list report nothing, in which case we
     /// let the call through and surface the script's own "unknown command"
     /// error rather than guessing.
+    ///
+    /// A cached "no" is re-asked, in case the script has been updated since.
     pub async fn has_capability(&self, name: &str) -> bool {
-        let Ok(info) = self.script_info().await else {
-            return true;
-        };
-        match info.get("capabilities").and_then(|c| c.as_array()) {
+        let lists = |info: &Value| match info.get("capabilities").and_then(|c| c.as_array()) {
             Some(caps) => caps.iter().any(|c| c.as_str() == Some(name)),
             None => true,
+        };
+        let cached = self.script_info.read().await.clone();
+        if cached.as_ref().is_some_and(lists) {
+            return true;
+        }
+        match self.send_uncached("get_script_info", &Value::Null).await {
+            Ok(info) => {
+                let listed = lists(&info);
+                *self.script_info.write().await = Some(info);
+                listed
+            }
+            Err(_) => true,
         }
     }
 
