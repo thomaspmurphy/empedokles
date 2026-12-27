@@ -3,7 +3,7 @@ use std::time::Duration;
 /// Everything that can go wrong between the MCP server and Ableton Live.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("could not reach Ableton Live at {addr}: {source}. Is Live running with the Crableton Control Surface selected in Settings > Link/Tempo/MIDI?")]
+    #[error("could not reach Ableton Live at {addr}: {source}. Is Live running with the Empedokles Control Surface selected in Settings > Tempo & MIDI?")]
     Connect {
         addr: String,
         #[source]

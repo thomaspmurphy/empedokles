@@ -1,7 +1,8 @@
 //! Musical analysis computed from a single session snapshot.
 //!
-//! The division of labour here is deliberate: these tools report *facts*, //! what the notes are, when parts enter, which registers overlap, and leave
-//! the judgement to the caller. Taste does not belong in a server.
+//! The division of labour here is deliberate: these tools report *facts*
+//! (what the notes are, when parts enter, which registers overlap) and leave
+//! the judgement to the caller.
 //!
 //! It all runs off one `get_session_snapshot` call, so the large payload stays
 //! on this side and only the analysis reaches the model.

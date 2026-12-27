@@ -8,9 +8,12 @@ Live 11's extended note API and the older tuple API.
 Run with: python3 remote_script/test_remote_script.py
 """
 
+import json
 import math
 import os
+import socket
 import sys
+import time
 import types
 import unittest
 
@@ -53,17 +56,17 @@ sys.modules.setdefault("Live", live)
 sys.modules.setdefault("Live.Clip", live_clip)
 sys.modules.setdefault("Live.Envelope", live_envelope)
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "Crableton"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "Empedokles"))
 import importlib.util
 
 spec = importlib.util.spec_from_file_location(
-    "abletonmcp",
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "Crableton", "__init__.py"),
+    "empedokles_remote_script",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "Empedokles", "__init__.py"),
 )
 mcp = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mcp)
 
-AbletonMCP = mcp.AbletonMCP
+Empedokles = mcp.Empedokles
 
 
 class FakeParameter(object):
@@ -73,27 +76,47 @@ class FakeParameter(object):
         self.automation_state = 0
 
 
-class TakeCommandTests(unittest.TestCase):
-    """The socket framing: newline-delimited, but tolerant of bare JSON."""
+class CommandServerTests(unittest.TestCase):
+    """The transport, over a real socket."""
 
-    def test_reads_one_command_and_keeps_the_rest(self):
-        command, rest = AbletonMCP._take_command('{"type":"a"}\n{"type":"b"}\n')
-        self.assertEqual(command["type"], "a")
-        command, rest = AbletonMCP._take_command(rest)
-        self.assertEqual(command["type"], "b")
-        self.assertEqual(AbletonMCP._take_command(rest), (None, ""))
+    def setUp(self):
+        self.server = mcp.CommandServer(
+            ("127.0.0.1", 0), lambda c: {"echo": c}, lambda message: None)
+        self.client = socket.create_connection(self.server.server_address, timeout=5)
+        self.replies = self.client.makefile("rb")
+        self.addCleanup(self.server.stop)
+        self.addCleanup(self.client.close)
+        self.addCleanup(self.replies.close)
 
-    def test_waits_for_an_incomplete_command(self):
-        partial = '{"type":"set_tem'
-        command, rest = AbletonMCP._take_command(partial)
-        self.assertIsNone(command)
-        self.assertEqual(rest, partial)
+    def reply(self):
+        return json.loads(self.replies.readline())
 
-    def test_accepts_undelimited_commands(self):
-        command, rest = AbletonMCP._take_command('{"type":"a"}{"type":"b"}')
-        self.assertEqual(command["type"], "a")
-        command, _ = AbletonMCP._take_command(rest)
-        self.assertEqual(command["type"], "b")
+    def test_answers_each_line_in_order(self):
+        self.client.sendall(b'{"type":"a"}\n\n{"type":"b"}\n')
+        self.assertEqual(self.reply(), {"echo": {"type": "a"}})
+        self.assertEqual(self.reply(), {"echo": {"type": "b"}})
+
+    def test_reassembles_a_command_split_inside_a_character(self):
+        data = json.dumps({"name": "Fl\u00f6te"}, ensure_ascii=False).encode("utf-8") + b"\n"
+        cut = data.index(b"\xc3") + 1
+        self.client.sendall(data[:cut])
+        time.sleep(0.05)
+        self.client.sendall(data[cut:])
+        self.assertEqual(self.reply(), {"echo": {"name": "Fl\u00f6te"}})
+
+    def test_malformed_input_is_reported_and_the_connection_survives(self):
+        self.client.sendall(b'{"type": oops}\n{"type":"b"}\n')
+        self.assertEqual(self.reply()["status"], "error")
+        self.assertEqual(self.reply(), {"echo": {"type": "b"}})
+
+    def test_stopping_closes_open_connections_and_frees_the_port(self):
+        self.client.sendall(b'{"type":"a"}\n')
+        self.reply()
+        address = self.server.server_address
+        self.server.stop()
+        self.assertEqual(self.replies.readline(), b"")
+        again = mcp.CommandServer(address, lambda c: c, lambda message: None)
+        again.stop()
 
 
 class EnumMappingTests(unittest.TestCase):
@@ -113,7 +136,7 @@ class EnumMappingTests(unittest.TestCase):
 
 class NoteValidationTests(unittest.TestCase):
     def test_fills_in_defaults(self):
-        notes = AbletonMCP._validate_notes([{"pitch": 60, "start_time": 0, "duration": 1}])
+        notes = Empedokles._validate_notes([{"pitch": 60, "start_time": 0, "duration": 1}])
         self.assertEqual(notes[0]["velocity"], 100)
         self.assertFalse(notes[0]["mute"])
         self.assertIsNone(notes[0]["probability"])
@@ -126,11 +149,11 @@ class NoteValidationTests(unittest.TestCase):
             ({"pitch": 60, "duration": 1}, "start_time"),
         ):
             with self.assertRaises(ValueError) as caught:
-                AbletonMCP._validate_notes([bad])
+                Empedokles._validate_notes([bad])
             self.assertIn(expected, str(caught.exception))
 
     def test_clamps_velocity_and_probability(self):
-        notes = AbletonMCP._validate_notes([
+        notes = Empedokles._validate_notes([
             {"pitch": 60, "start_time": 0, "duration": 1,
              "velocity": 900, "probability": 5.0},
         ])
@@ -141,33 +164,33 @@ class NoteValidationTests(unittest.TestCase):
 class EnvelopePointTests(unittest.TestCase):
     def test_clamps_values_to_the_parameter_range_and_sorts(self):
         parameter = FakeParameter(0.0, 1.0)
-        points = AbletonMCP._validated_points([[4, 2.0], [0, -1.0]], parameter)
+        points = Empedokles._validated_points([[4, 2.0], [0, -1.0]], parameter)
         self.assertEqual(points, [[0.0, 0.0], [4.0, 1.0]])
 
     def test_rejects_empty_and_malformed_points(self):
         parameter = FakeParameter()
         with self.assertRaises(ValueError):
-            AbletonMCP._validated_points([], parameter)
+            Empedokles._validated_points([], parameter)
         with self.assertRaises(ValueError):
-            AbletonMCP._validated_points([[0]], parameter)
+            Empedokles._validated_points([[0]], parameter)
         with self.assertRaises(ValueError):
-            AbletonMCP._validated_points([[-1, 0.5]], parameter)
+            Empedokles._validated_points([[-1, 0.5]], parameter)
 
 
 class EnvelopeStepTests(unittest.TestCase):
     """Live only writes steps, so ramps are approximated. Check the shape."""
 
     def test_a_single_point_holds_across_the_clip(self):
-        steps = AbletonMCP._envelope_steps([[0.0, 0.5]], "linear", 0.25, 16.0)
+        steps = Empedokles._envelope_steps([[0.0, 0.5]], "linear", 0.25, 16.0)
         self.assertEqual(steps, [(0.0, 16.0, 0.5)])
 
     def test_step_interpolation_holds_each_value(self):
-        steps = AbletonMCP._envelope_steps(
+        steps = Empedokles._envelope_steps(
             [[0.0, 0.0], [4.0, 1.0]], "step", 0.25, 4.0)
         self.assertEqual(steps, [(0.0, 4.0, 0.0)])
 
     def test_linear_interpolation_covers_the_span_without_gaps(self):
-        steps = AbletonMCP._envelope_steps(
+        steps = Empedokles._envelope_steps(
             [[0.0, 0.0], [4.0, 1.0]], "linear", 0.5, 4.0)
         self.assertEqual(len(steps), 8)
 
@@ -185,12 +208,12 @@ class EnvelopeStepTests(unittest.TestCase):
         self.assertAlmostEqual(values[0], 1.0 - values[-1], places=9)
 
     def test_equal_endpoints_collapse_to_one_step(self):
-        steps = AbletonMCP._envelope_steps(
+        steps = Empedokles._envelope_steps(
             [[0.0, 0.7], [8.0, 0.7]], "linear", 0.0625, 8.0)
         self.assertEqual(steps, [(0.0, 8.0, 0.7)])
 
     def test_the_last_value_is_held_to_the_end_of_the_clip(self):
-        steps = AbletonMCP._envelope_steps(
+        steps = Empedokles._envelope_steps(
             [[0.0, 0.0], [4.0, 1.0]], "linear", 1.0, 16.0)
         self.assertAlmostEqual(steps[-1][0], 4.0)
         self.assertAlmostEqual(steps[-1][1], 12.0)
@@ -199,7 +222,7 @@ class EnvelopeStepTests(unittest.TestCase):
     def test_multi_segment_shapes_keep_their_corners(self):
         # The filter sweep shape: rise, hold, rise, fall.
         points = [[0.0, 0.25], [16.0, 0.60], [32.0, 0.60], [48.0, 0.75], [56.0, 0.30]]
-        steps = AbletonMCP._envelope_steps(points, "linear", 1.0, 56.0)
+        steps = Empedokles._envelope_steps(points, "linear", 1.0, 56.0)
 
         self.assertAlmostEqual(steps[0][0], 0.0)
         self.assertAlmostEqual(steps[-1][0] + steps[-1][1], 56.0, places=9)
@@ -213,23 +236,23 @@ class EnvelopeStepTests(unittest.TestCase):
         self.assertAlmostEqual(holds[0][2], 0.60)
 
     def test_zero_length_segments_are_skipped(self):
-        steps = AbletonMCP._envelope_steps(
+        steps = Empedokles._envelope_steps(
             [[4.0, 0.1], [4.0, 0.9], [8.0, 0.9]], "linear", 1.0, 8.0)
         self.assertTrue(all(length > 0 for _, length, _ in steps))
 
 
 class NoteWindowTests(unittest.TestCase):
     def test_defaults_to_the_whole_clip(self):
-        from_pitch, pitch_span, from_time, time_span = AbletonMCP._note_window({})
+        from_pitch, pitch_span, from_time, time_span = Empedokles._note_window({})
         self.assertEqual((from_pitch, pitch_span, from_time), (0, 128, 0.0))
         self.assertGreater(time_span, 100000)
 
     def test_a_pitch_window_spans_to_the_top_by_default(self):
-        from_pitch, pitch_span, _, _ = AbletonMCP._note_window({"from_pitch": 60})
+        from_pitch, pitch_span, _, _ = Empedokles._note_window({"from_pitch": 60})
         self.assertEqual((from_pitch, pitch_span), (60, 68))
 
     def test_explicit_windows_are_passed_through(self):
-        window = AbletonMCP._note_window(
+        window = Empedokles._note_window(
             {"from_time": 4, "time_span": 4, "from_pitch": 36, "pitch_span": 1})
         self.assertEqual(window, (36, 1, 4.0, 4.0))
 
@@ -302,7 +325,7 @@ class LegacyClip(object):
 
 
 def script_for(clip):
-    script = AbletonMCP.__new__(AbletonMCP)
+    script = Empedokles.__new__(Empedokles)
     script._resolve_clip = lambda params: clip
     return script
 
@@ -406,7 +429,7 @@ class ModifyNotesTests(unittest.TestCase):
             ([{"note_id": 1, "mute": True}, {"note_id": 1, "pitch": 3}], "twice"),
         ):
             with self.assertRaises(ValueError) as caught:
-                AbletonMCP._validated_note_edits(changes)
+                Empedokles._validated_note_edits(changes)
             self.assertIn(expected, str(caught.exception))
 
     def test_needs_the_extended_api(self):
@@ -774,11 +797,11 @@ class FakeSong(object):
 
 
 class LiveSetScript(object):
-    """An AbletonMCP over a fake set, with deferred work run on demand."""
+    """An Empedokles over a fake set, with deferred work run on demand."""
 
     def __init__(self, tracks):
         self.song = FakeSong(tracks)
-        self.script = AbletonMCP.__new__(AbletonMCP)
+        self.script = Empedokles.__new__(Empedokles)
         self.script._song_ref = self.song
         self.script.log_message = lambda message: None
         self.pending = []
@@ -1457,7 +1480,7 @@ class CreateLocatorTests(unittest.TestCase):
 
 
 class LocatorPlayheadTests(unittest.TestCase):
-    """Issue #13: a stopped Live 12.4.6 playhead snapped beat 140 to 128."""
+    """A stopped Live 12.4.6 playhead snapped beat 140 to 128."""
 
     def run_deferred(self, live, call, params):
         responses = []
@@ -1808,7 +1831,7 @@ class MeterTests(unittest.TestCase):
 
 class HoldingMeterTrack(FakeTrack):
     """A meter like Live's: it catches every peak since the last read and falls
-    at `fall` per second (about what issue #3 measured), so short events smear
+    at `fall` per second (about what Live does), so short events smear
     across the following samples."""
 
     def __init__(self, name, signal, live, fall=0.35):
@@ -1847,7 +1870,7 @@ class HoldingMeterTrack(FakeTrack):
 
 
 class ProbeMeterDecayTests(unittest.TestCase):
-    """Issue #3, as measured in Live 12.4.6 at 120 bpm around bar 70 (beat 276)."""
+    """Meter traces measured in Live 12.4.6 at 120 bpm, around beat 276."""
 
     def probe(self, signals, params, playing_from=None, primed=None):
         live = LiveSetScript([])
@@ -1930,13 +1953,13 @@ class ProbeMeterDecayTests(unittest.TestCase):
 
 
 class RelativeDropTests(unittest.TestCase):
-    """Per-beat trace_min values measured in Live 12.4.6 (issue #3), from 5 beats
+    """Per-beat trace_min values measured in Live 12.4.6, from 5 beats
     before the probed beat."""
 
     def drop(self, mins, **options):
         beats = list(range(332, 332 + len(mins)))
-        opts = mcp.AbletonMCP._probe_options(options)
-        return mcp.AbletonMCP._relative_drop(beats, mins, 337, opts)
+        opts = mcp.Empedokles._probe_options(options)
+        return mcp.Empedokles._relative_drop(beats, mins, 337, opts)
 
     def test_a_three_beat_dropout_a_beat_early_is_a_dip(self):
         drop = self.drop([0.81, 0.81, 0.81, 0.402, 0.486, 0.802, 0.802, 0.802, 0.655, 0.555,
@@ -1975,11 +1998,11 @@ class RelativeDropTests(unittest.TestCase):
         self.assertIsNone(self.drop([0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8,
                                      0.8, 0.8], lag=0))
         with self.assertRaises(ValueError):
-            mcp.AbletonMCP._probe_options({"dip_depth": 1.5})
+            mcp.Empedokles._probe_options({"dip_depth": 1.5})
 
 
 class GroupedMeterTests(unittest.TestCase):
-    """Live 12.4 reads 0 on the meters of tracks inside a group (issue #3)."""
+    """Live 12.4 reads 0 on the meters of tracks inside a group."""
 
     def grouped_set(self):
         live = metered_set()

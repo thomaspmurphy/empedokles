@@ -22,8 +22,6 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             host: "127.0.0.1".to_string(),
-            // The bundled Crableton script listens here. Set ABLETON_PORT=9877
-            // to drive the upstream ableton-mcp script instead.
             port: 9878,
             pool_size: 4,
             timeout: Duration::from_secs(15),
@@ -38,11 +36,11 @@ impl Config {
         Self {
             host: env_str("ABLETON_HOST").unwrap_or(d.host),
             port: env_parse("ABLETON_PORT").unwrap_or(d.port),
-            pool_size: env_parse("CRABLETON_POOL_SIZE").unwrap_or(d.pool_size).clamp(1, 16),
-            timeout: env_parse::<u64>("CRABLETON_TIMEOUT_MS")
+            pool_size: env_parse("EMPEDOKLES_POOL_SIZE").unwrap_or(d.pool_size).clamp(1, 16),
+            timeout: env_parse::<u64>("EMPEDOKLES_TIMEOUT_MS")
                 .map(Duration::from_millis)
                 .unwrap_or(d.timeout),
-            browser_cache_ttl: env_parse::<u64>("CRABLETON_BROWSER_CACHE_SECS")
+            browser_cache_ttl: env_parse::<u64>("EMPEDOKLES_BROWSER_CACHE_SECS")
                 .map(Duration::from_secs)
                 .unwrap_or(d.browser_cache_ttl),
         }

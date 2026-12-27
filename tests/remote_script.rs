@@ -3,13 +3,13 @@
 //! a command added on one side and forgotten on the other fails here rather
 //! than at the first tool call against a live set.
 
-use crableton::{REMOTE_SCRIPT, REMOTE_SCRIPT_VERSION, tools};
+use empedokles::{REMOTE_SCRIPT, REMOTE_SCRIPT_VERSION, tools};
 use std::collections::HashSet;
 
 /// Commands the Remote Script routes before the handler table.
 const SPECIAL_COMMANDS: &[&str] = &["batch", "get_script_info"];
 
-/// Commands crableton answers itself. Either it never touches Live (the
+/// Commands empedokles answers itself. Either it never touches Live (the
 /// bundled references) or it gathers its own snapshot (the analyses), so
 /// neither needs a handler in the Remote Script.
 fn is_local(command: &str) -> bool {

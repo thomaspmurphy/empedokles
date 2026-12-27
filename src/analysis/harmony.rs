@@ -504,7 +504,7 @@ mod tests {
 
     #[test]
     fn names_dorian_rather_than_a_minor_key_with_a_wrong_sixth() {
-        // The exact pitch content of a real 5/4 set: B C# D E F# G# A, no G.
+        // B C# D E F# G# A, no G.
         // The correlation calls this B minor and reports the G# as foreign,
         // when G# is precisely what makes it Dorian.
         let weights = weights_of(&[

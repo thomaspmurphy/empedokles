@@ -1,6 +1,6 @@
 {
   "version": "Live 12",
-  "note": "Condensed reference to Ableton's Live Object Model, the API a MIDI Remote Script can reach. Covers the members crableton uses or that are useful for reasoning about what Live can do; it is not the complete model, and availability varies by Live version and edition. Members marked read-only cannot be changed by any tool, however the request is phrased.",
+  "note": "Condensed reference to Ableton's Live Object Model, the API a MIDI Remote Script can reach. Covers the members empedokles uses or that are useful for reasoning about what Live can do; it is not the complete model, and availability varies by Live version and edition. Members marked read-only cannot be changed by any tool, however the request is phrased.",
   "classes": [
     {
       "name": "Application",

@@ -77,7 +77,7 @@ fn guard_refusal(params: &Value, supported: bool) -> Option<String> {
     let arg = guard_carried(params)?;
     Some(format!(
         "the Remote Script running in Live does not check `{arg}`, so the call was not \
-         sent. Run `crableton install` and restart Ableton Live to update it, or retry \
+         sent. Run `empedokles install` and restart Ableton Live to update it, or retry \
          without the guard."
     ))
 }
@@ -153,7 +153,7 @@ impl AbletonServer {
                 .ok_or_else(|| format!("step {i}: unknown tool `{name}`"))?;
             if is_local(tool.command) || is_analysis(tool.command) {
                 return Err(format!(
-                    "step {i}: `{name}` is answered by crableton rather than Live, so it \
+                    "step {i}: `{name}` is answered by empedokles rather than Live, so it \
                      cannot run inside a batch"
                 ));
             }
@@ -253,7 +253,7 @@ impl AbletonServer {
                 if !self.live.has_capability("get_simpler_sample").await {
                     return Err(Error::Live(
                         "the Remote Script running in Live cannot report a Simpler's sample. \
-                         Run `crableton install` and reload the Remote Script."
+                         Run `empedokles install` and reload the Remote Script."
                             .to_string(),
                     ));
                 }
@@ -354,7 +354,7 @@ impl AbletonServer {
         if !self.live.has_capability(tool.command).await {
             return tool_error(Error::Live(format!(
                 "the Remote Script running in Live does not support `{}`. \
-                 Run `crableton install` and restart Ableton Live to update it.",
+                 Run `empedokles install` and restart Ableton Live to update it.",
                 tool.command
             )));
         }
@@ -375,7 +375,7 @@ impl AbletonServer {
                 Ok(false) => {
                     return tool_error(Error::Live(format!(
                         "the Remote Script running in Live does not understand `{arg}`. Run \
-                         `crableton install` and reload the Remote Script, or pass a raw value."
+                         `empedokles install` and reload the Remote Script, or pass a raw value."
                     )));
                 }
                 Err(e) => return tool_error(e),
@@ -441,8 +441,8 @@ impl ServerHandler for AbletonServer {
     fn get_info(&self) -> InitializeResult {
         InitializeResult::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(
-                Implementation::new("crableton", env!("CARGO_PKG_VERSION"))
-                    .with_title("Crableton, Ableton Live"),
+                Implementation::new("empedokles", env!("CARGO_PKG_VERSION"))
+                    .with_title("Empedokles for Ableton Live"),
             )
             .with_instructions(INSTRUCTIONS)
     }
@@ -539,7 +539,7 @@ mod tests {
         ] });
         for guarded in [&single, &target, &batch] {
             let reason = guard_refusal(guarded, false).expect("should refuse");
-            assert!(reason.contains("crableton install"), "{reason}");
+            assert!(reason.contains("empedokles install"), "{reason}");
             assert_eq!(guard_refusal(guarded, true), None);
         }
         assert!(guard_refusal(&target, false).unwrap().contains("expect_target_track_name"));

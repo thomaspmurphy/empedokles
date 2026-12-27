@@ -1,45 +1,35 @@
-# Crableton, the Live-side half of the crableton MCP server.
-#
-# Ableton Live only loads Python control surfaces, so this script runs inside
-# Live, exposes its object model over a TCP socket, and is driven by the
-# crableton MCP server.
-#
-# Two rules shape everything here:
-#
-#   1. Live's API may only be touched from its main thread. Socket work happens
-#      on client threads, so anything that reads or writes the model is handed
-#      to the main thread via schedule_message and answered through a queue.
-#   2. Some of Live's writes do not take effect within the tick that made them
-#      (moving the playhead, most notably). Handlers that depend on a previous
-#      write landing must defer to a later tick rather than assume.
-#
-# Install with `crableton install`, then pick "Crableton" as a Control Surface
-# in Live's settings.
+"""Empedokles, the half of the empedokles MCP server that runs inside Live.
 
-from __future__ import absolute_import, print_function, unicode_literals
+Live only loads Python control surfaces, so this one serves Live's object model
+over a local TCP socket. `empedokles install` puts it in the User Library.
+
+Two rules shape everything here:
+
+1. Live's API may only be touched from its main thread. Connections are served
+   on their own threads, so work is handed over via schedule_message and
+   answered through a queue.
+2. Some writes do not take effect within the tick that made them (moving the
+   playhead, most notably). Handlers that depend on an earlier write landing
+   must defer to a later tick.
+"""
 
 import json
 import math
+import queue
 import re
 import socket
+import socketserver
 import threading
 import time
 import traceback
 
 from _Framework.ControlSurface import ControlSurface
 
-try:
-    import Queue as queue  # Python 2
-except ImportError:
-    import queue  # Python 3
-
-# 9878, not 9877: the upstream ableton-mcp script uses 9877, and both can be
-# selected as Control Surfaces at the same time. Different ports is all it takes
-# for them to coexist.
+# ableton-mcp listens on 9877; a different port lets both run side by side.
 DEFAULT_PORT = 9878
 HOST = "127.0.0.1"
 
-SCRIPT_VERSION = "2.6.0"
+SCRIPT_VERSION = "2.7.0"
 PROTOCOL_VERSION = 2
 
 # Sentinel returned by handlers that will answer on a later tick.
@@ -213,132 +203,96 @@ ENTRY_PERSIST_BEATS = 1.0
 ENTRY_DIP_BEATS = 1.0
 # A dip is a fall of this fraction below the track's usual per-beat minimum. Live's
 # meters fall so slowly that 2-3 beat volume dropouts only took a ~0.8 track to
-# 0.40 and 0.61 (issue #3), never near silence; 0.35 would miss the second.
+# 0.40 and 0.61, never near silence; 0.35 would miss the second.
 ENTRY_DIP_DEPTH = 0.2
 # The meters lag, so a dip may show up to this many beats either side of the beat.
 ENTRY_LAG_BEATS = 2.0
 # Roughly how long Live's output meters take to fall from ~0.8 to ~0.1 after a
-# sound stops: issue #3's dropout traces fell about 0.3 per second.
+# sound stops: measured dropouts fell about 0.3 per second.
 METER_DECAY_SECONDS = 2.0
 
 
+class CommandConnection(socketserver.StreamRequestHandler):
+    """One MCP server connection: a JSON command per line, a JSON reply per line."""
+
+    disable_nagle_algorithm = True
+
+    def setup(self):
+        super().setup()
+        self.server.connections.add(self.connection)
+
+    def handle(self):
+        for line in self.rfile:
+            if not line.strip():
+                continue
+            try:
+                command = json.loads(line)
+            except ValueError as e:
+                reply = {"status": "error", "message": "not valid JSON: %s" % e}
+            else:
+                reply = self.server.answer(command)
+            self.wfile.write(json.dumps(reply).encode("utf-8") + b"\n")
+
+    def finish(self):
+        self.server.connections.discard(self.connection)
+        super().finish()
+
+
+class CommandServer(socketserver.ThreadingTCPServer):
+    """Accepts connections in the background and answers each on its own thread."""
+
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 8
+
+    def __init__(self, address, answer, log):
+        self.answer = answer
+        self.log = log
+        self.connections = set()
+        super().__init__(address, CommandConnection)
+        # stop() waits up to one poll on Live's main thread, so keep it short.
+        threading.Thread(target=self.serve_forever, args=(0.05,), daemon=True).start()
+
+    def handle_error(self, request, client_address):
+        self.log("connection dropped: %s" % traceback.format_exc())
+
+    def stop(self):
+        self.shutdown()
+        self.server_close()
+        # Clients pool connections, so an open one would keep talking to a
+        # control surface that Live has already discarded.
+        for connection in list(self.connections):
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
 def create_instance(c_instance):
-    return AbletonMCP(c_instance)
+    return Empedokles(c_instance)
 
 
-class AbletonMCP(ControlSurface):
+class Empedokles(ControlSurface):
     """Serves Live's object model over TCP."""
 
     def __init__(self, c_instance):
-        ControlSurface.__init__(self, c_instance)
-        self.log_message("Crableton %s starting" % SCRIPT_VERSION)
-
+        super().__init__(c_instance)
         self._song_ref = self.song()
-        self.running = False
-        self.server = None
-        self.server_thread = None
-        self.client_threads = []
-
         self._handlers = self._build_handlers()
-
-        self.start_server()
-        self.show_message("Crableton %s: listening on port %d" % (SCRIPT_VERSION, DEFAULT_PORT))
-
-    # ── Lifecycle ────────────────────────────────────────────────────────────
+        self._server = None
+        try:
+            self._server = CommandServer(
+                (HOST, DEFAULT_PORT), self._process_command, self.log_message)
+            status = "listening on port %d" % DEFAULT_PORT
+        except OSError as e:
+            status = "port %d unavailable, %s" % (DEFAULT_PORT, e)
+        self.log_message("Empedokles %s: %s" % (SCRIPT_VERSION, status))
+        self.show_message("Empedokles %s: %s" % (SCRIPT_VERSION, status))
 
     def disconnect(self):
-        self.log_message("Crableton disconnecting")
-        self.running = False
-        if self.server:
-            try:
-                self.server.close()
-            except Exception:
-                pass
-            self.server = None
-        ControlSurface.disconnect(self)
-
-    def start_server(self):
-        try:
-            self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self.server.bind((HOST, DEFAULT_PORT))
-            self.server.listen(8)
-            self.running = True
-            self.server_thread = threading.Thread(target=self._server_thread)
-            self.server_thread.daemon = True
-            self.server_thread.start()
-            self.log_message("Listening on %s:%d" % (HOST, DEFAULT_PORT))
-        except Exception as e:
-            self.log_message("Could not start server: %s" % e)
-            self.show_message("Crableton: port %d unavailable, %s" % (DEFAULT_PORT, e))
-
-    def _server_thread(self):
-        try:
-            self.server.settimeout(1.0)
-            while self.running:
-                try:
-                    client, address = self.server.accept()
-                except socket.timeout:
-                    continue
-                except Exception:
-                    if self.running:
-                        self.log_message("Accept failed: %s" % traceback.format_exc())
-                    continue
-
-                thread = threading.Thread(target=self._handle_client, args=(client,))
-                thread.daemon = True
-                thread.start()
-                self.client_threads = [t for t in self.client_threads if t.is_alive()]
-                self.client_threads.append(thread)
-        except Exception:
-            self.log_message("Server thread died: %s" % traceback.format_exc())
-
-    def _handle_client(self, client):
-        """One command at a time per connection; the MCP server opens several."""
-        buffer = ""
-        try:
-            client.settimeout(None)
-            while self.running:
-                data = client.recv(65536)
-                if not data:
-                    break
-                try:
-                    buffer += data.decode("utf-8")
-                except AttributeError:
-                    buffer += data
-
-                # Commands are newline-delimited, but tolerate a client that
-                # sends bare concatenated JSON.
-                while True:
-                    command, buffer = self._take_command(buffer)
-                    if command is None:
-                        break
-                    response = self._process_command(command)
-                    payload = json.dumps(response) + "\n"
-                    try:
-                        client.sendall(payload.encode("utf-8"))
-                    except AttributeError:
-                        client.sendall(payload)
-        except Exception:
-            self.log_message("Client handler stopped: %s" % traceback.format_exc())
-        finally:
-            try:
-                client.close()
-            except Exception:
-                pass
-
-    @staticmethod
-    def _take_command(buffer):
-        """Pull one complete JSON object off the front of the buffer."""
-        stripped = buffer.lstrip()
-        if not stripped:
-            return None, ""
-        decoder = json.JSONDecoder()
-        try:
-            command, end = decoder.raw_decode(stripped)
-        except ValueError:
-            return None, buffer  # incomplete; wait for more
-        return command, stripped[end:]
+        if self._server:
+            self._server.stop()
+        super().disconnect()
 
     # ── Dispatch ─────────────────────────────────────────────────────────────
 
@@ -460,7 +414,7 @@ class AbletonMCP(ControlSurface):
 
         first_track = song.tracks[0] if len(song.tracks) else None
         return {
-            "name": "Crableton",
+            "name": "Empedokles",
             "script_version": SCRIPT_VERSION,
             "protocol_version": PROTOCOL_VERSION,
             "port": DEFAULT_PORT,
@@ -1622,7 +1576,7 @@ class AbletonMCP(ControlSurface):
         """(group name, its position in sources) for a grouped track, else None.
 
         Live 12.4 reads 0 on the meters of tracks inside a group while the
-        group track meters their sum (issue #3).
+        group track meters their sum.
         """
         if not self._get(track, "is_grouped", False):
             return None
@@ -1720,7 +1674,7 @@ class AbletonMCP(ControlSurface):
 
     @staticmethod
     def _probe_options(params):
-        """Optional probe_entry tuning, with the defaults tuned on issue #3's cases."""
+        """Optional probe_entry tuning."""
         options = {
             "silent": float(params.get("silent") if params.get("silent") is not None
                             else ENTRY_SILENT),
@@ -1845,7 +1799,7 @@ class AbletonMCP(ControlSurface):
         """Find a dropout in a track's per-beat minimum levels, relative to its own level.
 
         Live's meters fall slowly, so a short dropout never reaches silence: it
-        shows as a fall in the per-beat minimum (issue #3). The reference is the
+        shows as a fall in the per-beat minimum. The reference is the
         median of the minimums in the beats before `beat`: before_min would be
         the dip itself when meter lag puts it a beat early, and before_avg is
         pulled up by held peaks. A fall of `dip_depth` below it, starting no
@@ -1903,7 +1857,7 @@ class AbletonMCP(ControlSurface):
         """Classify each track's change at `beat` from its meter samples.
 
         Live's meters hold peaks and fall slowly, so averages blur short events
-        (issue #3). An entry or rise only counts when it holds for `persist`
+       . An entry or rise only counts when it holds for `persist`
         beats beyond the meter's own `decay`, since one sparse hit keeps the
         meter up for about that long. Dips and exits are judged relative to the
         track's own level by _relative_drop.
@@ -2307,10 +2261,9 @@ class AbletonMCP(ControlSurface):
 
         envelope = clip.automation_envelope(parameter)
         if envelope is None:
-            # An Arrangement copy can hold clip envelopes, but
-            # `automation_envelope(parameter)` will not resolve them, the parameter object belongs to the track, not the
-            # placed copy. They are still reachable by walking the clip's own
-            # envelope collection.
+            # An Arrangement copy can hold clip envelopes that
+            # `automation_envelope(parameter)` will not resolve, because the
+            # parameter belongs to the track. Walk the clip's own collection.
             envelope = self._envelope_from_collection(clip, parameter)
         if envelope is not None or not create:
             return clip, parameter, envelope
