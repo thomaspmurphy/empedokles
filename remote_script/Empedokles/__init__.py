@@ -5,9 +5,10 @@ over a local TCP socket. `empedokles install` puts it in the User Library.
 
 Two rules shape everything here:
 
-1. Live's API may only be touched from its main thread. Connections are served
-   on their own threads, so work is handed over via schedule_message and
-   answered through a queue.
+1. Everything runs on Live's main thread, inside its display tick, about every
+   100 ms. Live holds Python's GIL between ticks, so a socket thread would wait
+   for a tick at every step; polling the sockets from the tick is about six
+   times faster and keeps all Live API access on the thread it needs.
 2. Some writes do not take effect within the tick that made them (moving the
    playhead, most notably). Handlers that depend on an earlier write landing
    must defer to a later tick.
@@ -15,11 +16,8 @@ Two rules shape everything here:
 
 import json
 import math
-import queue
 import re
 import socket
-import socketserver
-import threading
 import time
 import traceback
 
@@ -34,6 +32,15 @@ PROTOCOL_VERSION = 2
 
 # Sentinel returned by handlers that will answer on a later tick.
 DEFERRED = object()
+
+# Main-thread time after which a tick starts no further commands.
+TICK_BUDGET_SECONDS = 0.05
+
+# Kernel buffer per connection: whatever does not fit waits for the next tick.
+SOCKET_BUFFER_BYTES = 4 * 1024 * 1024
+
+# Commands that change nothing; empedokles relies on the same prefixes to retry.
+READ_PREFIXES = ("get_", "search_", "describe_")
 
 # How many main-thread ticks a deferred handler may wait before giving up.
 MAX_DEFER_TICKS = 40
@@ -212,60 +219,218 @@ ENTRY_LAG_BEATS = 2.0
 METER_DECAY_SECONDS = 2.0
 
 
-class CommandConnection(socketserver.StreamRequestHandler):
-    """One MCP server connection: a JSON command per line, a JSON reply per line."""
+def _encode(reply):
+    """One reply line. The command has already run, so this must not fail."""
+    try:
+        text = json.dumps(reply, allow_nan=False, default=str)
+    except ValueError:
+        text = json.dumps(_finite(reply), default=str)
+    return text.encode("utf-8") + b"\n"
 
-    disable_nagle_algorithm = True
 
-    def setup(self):
-        super().setup()
-        self.server.connections.add(self.connection)
+def _finite(value):
+    """Replace NaN and the infinities, which JSON cannot carry, with None."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return dict((k, _finite(v)) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return [_finite(v) for v in value]
+    return value
 
-    def handle(self):
-        for line in self.rfile:
-            if not line.strip():
-                continue
+
+class Connection(object):
+    """One client socket: a JSON command per line in, a JSON reply per line out."""
+
+    def __init__(self, sock):
+        sock.setblocking(False)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        for option in (socket.SO_SNDBUF, socket.SO_RCVBUF):
             try:
-                command = json.loads(line)
-            except ValueError as e:
-                reply = {"status": "error", "message": "not valid JSON: %s" % e}
-            else:
-                reply = self.server.answer(command)
-            self.wfile.write(json.dumps(reply).encode("utf-8") + b"\n")
-
-    def finish(self):
-        self.server.connections.discard(self.connection)
-        super().finish()
-
-
-class CommandServer(socketserver.ThreadingTCPServer):
-    """Accepts connections in the background and answers each on its own thread."""
-
-    allow_reuse_address = True
-    daemon_threads = True
-    request_queue_size = 8
-
-    def __init__(self, address, answer, log):
-        self.answer = answer
-        self.log = log
-        self.connections = set()
-        super().__init__(address, CommandConnection)
-        # stop() waits up to one poll on Live's main thread, so keep it short.
-        threading.Thread(target=self.serve_forever, args=(0.05,), daemon=True).start()
-
-    def handle_error(self, request, client_address):
-        self.log("connection dropped: %s" % traceback.format_exc())
-
-    def stop(self):
-        self.shutdown()
-        self.server_close()
-        # Clients pool connections, so an open one would keep talking to a
-        # control surface that Live has already discarded.
-        for connection in list(self.connections):
-            try:
-                connection.shutdown(socket.SHUT_RDWR)
+                sock.setsockopt(socket.SOL_SOCKET, option, SOCKET_BUFFER_BYTES)
             except OSError:
-                pass
+                pass  # the system default is only slower
+        self.sock = sock
+        self.inbox = bytearray()
+        self.outbox = bytearray()
+        self.busy = False
+        self.open = True
+
+    def receive(self):
+        """Take in whatever has arrived.
+
+        A client that gave up on a command closes its socket, so commands that
+        have not started by then are discarded with the connection.
+        """
+        try:
+            while True:
+                data = self.sock.recv(1 << 20)
+                if not data:
+                    self.close()
+                    return
+                self.inbox += data
+        except (BlockingIOError, InterruptedError):
+            pass
+        except OSError:
+            self.close()
+
+    def peek_line(self):
+        end = self.inbox.find(b"\n")
+        return None if end < 0 else bytes(self.inbox[:end])
+
+    def drop_line(self, line):
+        del self.inbox[:len(line) + 1]
+
+    def send(self, reply):
+        self.outbox += _encode(reply)
+
+    def flush(self):
+        try:
+            while self.open and self.outbox:
+                sent = self.sock.send(self.outbox)
+                del self.outbox[:sent]
+        except (BlockingIOError, InterruptedError):
+            pass
+        except OSError:
+            self.close()
+
+    def close(self):
+        self.open = False
+        self.sock.close()
+
+
+class CommandServer(object):
+    """Serves every connection from poll(), which Live's display tick calls.
+
+    `start(command, reply)` runs a command and calls `reply` once, either
+    before returning or on a later tick. `may_start(command)` can hold one back.
+    """
+
+    def __init__(self, address, start, may_start=lambda command: True):
+        self._start = start
+        self._may_start = may_start
+        self._connections = []
+        self._polling = False
+        self._listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            self._listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self._listener.bind(address)
+            self._listener.listen(16)
+            self._listener.setblocking(False)
+        except OSError:
+            self._listener.close()
+            raise
+        self.address = self._listener.getsockname()
+
+    def poll(self):
+        # A dialog opened by a command can run Live's ticks inside that command.
+        if self._polling:
+            return
+        self._polling = True
+        try:
+            self._serve()
+        finally:
+            self._polling = False
+
+    def _serve(self):
+        self._accept()
+        deadline = time.monotonic() + TICK_BUDGET_SECONDS
+        for connection in self._connections:
+            connection.receive()
+        for connection in self._connections:
+            while connection.open and not connection.busy and time.monotonic() < deadline:
+                if not self._start_next(connection):
+                    break
+            connection.flush()
+        # Whoever was served last goes first, so a full tick starves nobody.
+        self._connections = [c for c in reversed(self._connections) if c.open]
+
+    def _accept(self):
+        while True:
+            try:
+                sock, _ = self._listener.accept()
+            except OSError:
+                return  # nobody is waiting
+            self._connections.append(Connection(sock))
+
+    def _start_next(self, connection):
+        """Start the connection's next command; False when there is none to start."""
+        line = connection.peek_line()
+        if line is None:
+            return False
+        if not line.strip():
+            connection.drop_line(line)
+            return True
+        try:
+            command = json.loads(line)
+            if not isinstance(command, dict):
+                raise ValueError("a command must be an object")
+        except ValueError as e:
+            connection.drop_line(line)
+            connection.send({"status": "error", "message": "not a valid command: %s" % e})
+            return True
+        if not self._may_start(command):
+            return False
+        connection.drop_line(line)
+        connection.busy = True
+
+        def reply(response):
+            connection.busy = False
+            if command.get("id") is not None:
+                response["id"] = command["id"]
+            if connection.open:
+                connection.send(response)
+
+        self._start(command, reply)
+        return True
+
+    def close(self):
+        self._listener.close()
+        for connection in self._connections:
+            connection.close()
+        self._connections = []
+
+
+class Job(object):
+    """One command from start to reply, however many ticks it takes."""
+
+    def __init__(self, command_type, reply, log):
+        self.command_type = command_type
+        self.done = False
+        self._reply = reply
+        self._log = log
+        self._cleanup = None
+
+    def on_failure(self, cleanup):
+        """Run `cleanup` if a later step raises. The job's own ending calls it too,
+        so the returned function only acts once."""
+        ran = []
+
+        def once():
+            if not ran:
+                ran.append(True)
+                cleanup()
+
+        self._cleanup = once
+        return once
+
+    def respond(self, outcome):
+        if self.done:
+            return
+        self.done = True
+        if "error" in outcome:
+            self._reply({"status": "error", "message": outcome["error"]})
+        else:
+            self._reply({"status": "success", "result": outcome["ok"]})
+
+    def fail(self, error):
+        self._log("%s failed: %s" % (self.command_type, traceback.format_exc()))
+        if self._cleanup is not None:
+            try:
+                self._cleanup()
+            except Exception:
+                self._log("cleanup failed: %s" % traceback.format_exc())
+        self.respond({"error": str(error) or error.__class__.__name__})
 
 
 def create_instance(c_instance):
@@ -282,87 +447,96 @@ class Empedokles(ControlSurface):
         self._server = None
         try:
             self._server = CommandServer(
-                (HOST, DEFAULT_PORT), self._process_command, self.log_message)
+                (HOST, DEFAULT_PORT), self._start_command, self._may_start)
             status = "listening on port %d" % DEFAULT_PORT
         except OSError as e:
             status = "port %d unavailable, %s" % (DEFAULT_PORT, e)
         self.log_message("Empedokles %s: %s" % (SCRIPT_VERSION, status))
         self.show_message("Empedokles %s: %s" % (SCRIPT_VERSION, status))
 
-    def disconnect(self):
+    def update_display(self):
+        super().update_display()  # runs the deferred steps, whose replies go out below
         if self._server:
-            self._server.stop()
+            self._server.poll()
+
+    def disconnect(self):
+        if self._exclusive is not None and not self._exclusive.done:
+            self._exclusive.fail(RuntimeError("the control surface was disconnected"))
+        if self._server:
+            self._server.close()
+            self._server = None
         super().disconnect()
 
     # ── Dispatch ─────────────────────────────────────────────────────────────
 
-    def _process_command(self, command):
-        command_id = command.get("id")
+    # The job whose code is running now, and the last edit to span several ticks.
+    # Until that one is done only reads may start, or an edit could land between
+    # its steps.
+    _job = None
+    _exclusive = None
+
+    def _may_start(self, command):
+        if self._exclusive is None or self._exclusive.done:
+            return True
+        return self._is_read(command.get("type"))
+
+    @staticmethod
+    def _is_read(command_type):
+        return str(command_type).startswith(READ_PREFIXES)
+
+    def _start_command(self, command, reply):
+        command_type = command.get("type", "")
+        job = Job(command_type, reply, self.log_message)
+
+        def run():
+            handler = self._handlers.get(command_type)
+            if handler is None:
+                raise ValueError("unknown command: %s" % command_type)
+            result = handler(command.get("params") or {}, job.respond)
+            if result is not DEFERRED:
+                job.respond({"ok": result})
+            elif not self._is_read(command_type):
+                self._exclusive = job
+
+        self._run_step(job, run)
+
+    def _run_step(self, job, step):
+        """Run one step of a job, ending the job if the step raises."""
+        if job is not None and job.done:
+            return
+        outer, self._job = self._job, job
         try:
-            result = self._run(command.get("type", ""), command.get("params") or {})
-            response = {"status": "success", "result": result}
+            step()
         except Exception as e:
-            self.log_message("%s failed: %s" % (command.get("type"), traceback.format_exc()))
-            response = {"status": "error", "message": str(e) or e.__class__.__name__}
-        if command_id is not None:
-            response["id"] = command_id
-        return response
-
-    def _run(self, command_type, params):
-        if command_type == "get_script_info":
-            return self._get_script_info()
-        if command_type == "batch":
-            return self._on_main_thread(self._batch, params)
-
-        handler = self._handlers.get(command_type)
-        if handler is None:
-            raise KeyError("unknown command: %s" % command_type)
-        return self._on_main_thread(handler, params)
-
-    def _on_main_thread(self, handler, params):
-        """Run a handler on Live's main thread and wait for its result.
-
-        A handler may return DEFERRED and call ``respond`` itself later, which
-        is how anything needing more than one tick is expressed.
-        """
-        answer = queue.Queue(1)
-
-        def task():
-            try:
-                result = handler(params, answer.put)
-                if result is not DEFERRED:
-                    answer.put({"ok": result})
-            except Exception as e:
-                self.log_message("main-thread task failed: %s" % traceback.format_exc())
-                answer.put({"error": str(e) or e.__class__.__name__})
-
-        try:
-            self.schedule_message(0, task)
-        except AssertionError:
-            task()  # already on the main thread
-
-        try:
-            outcome = answer.get(timeout=100.0)
-        except queue.Empty:
-            raise RuntimeError("Live did not finish the operation in time")
-
-        if "error" in outcome:
-            raise RuntimeError(outcome["error"])
-        return outcome["ok"]
+            if job is None:
+                raise
+            job.fail(e)
+        finally:
+            self._job = outer
 
     def _defer(self, ticks, fn):
-        """Run fn after `ticks` main-thread ticks."""
+        """Run fn, as the next step of the current job, after `ticks` ticks.
+
+        A handler that defers returns DEFERRED and calls `respond` itself.
+        """
         if ticks <= 0:
             fn()
             return
+        job = self._job
+        self._schedule(ticks, lambda: self._run_step(job, fn))
+
+    def _schedule(self, ticks, fn):
         self.schedule_message(ticks, fn)
+
+    def _on_failure(self, cleanup):
+        """Make sure `cleanup` runs even if a later step of this job raises."""
+        return cleanup if self._job is None else self._job.on_failure(cleanup)
 
     def _batch(self, params, respond):
         """Run a list of commands in one main-thread pass.
 
-        This is the reason batching is worth having: each command otherwise
-        costs a socket round trip plus a scheduling tick, and the user watches
-        the set change one step at a time.
+        Sent separately, each command waits for its own tick, and the user
+        watches the set change one step at a time.
         """
         commands = params.get("commands") or []
         stop_on_error = params.get("stop_on_error", True)
@@ -370,7 +544,7 @@ class Empedokles(ControlSurface):
 
         for step, command in enumerate(commands):
             command_type = command.get("type", "")
-            handler = self._handlers.get(command_type)
+            handler = None if command_type == "batch" else self._handlers.get(command_type)
             if handler is None:
                 outcome = {"step": step, "command": command_type,
                            "status": "error", "message": "unknown command"}
@@ -401,7 +575,7 @@ class Empedokles(ControlSurface):
             "results": results,
         }
 
-    def _get_script_info(self):
+    def _get_script_info(self, params, respond):
         song = self._song_ref
         # Ask the class, not a clip in the set: a set with no Session clips
         # would otherwise report no envelope support at all.
@@ -419,7 +593,7 @@ class Empedokles(ControlSurface):
             "protocol_version": PROTOCOL_VERSION,
             "port": DEFAULT_PORT,
             "live_version": self._live_version(),
-            "capabilities": sorted(self._handlers.keys()) + ["batch", "get_script_info"],
+            "capabilities": sorted(self._handlers),
             "features": {
                 "batch": True,
                 "clip_envelopes": clip_envelopes,
@@ -446,6 +620,8 @@ class Empedokles(ControlSurface):
 
     def _build_handlers(self):
         return {
+            "batch": self._batch,
+            "get_script_info": self._get_script_info,
             # song / transport
             "describe_live_object": self._describe_live_object,
             "get_session_info": self._get_session_info,
@@ -1732,6 +1908,8 @@ class Empedokles(ControlSurface):
             if not was_playing:
                 song.stop_playing()
             song.current_song_time = original
+
+        restore = self._on_failure(restore)
 
         def fail(e):
             try:
@@ -4081,7 +4259,7 @@ class Empedokles(ControlSurface):
             if was_playing:
                 song.continue_playing()
 
-        return was_playing, restore
+        return was_playing, self._on_failure(restore)
 
     def _place_playhead(self, target, done, moves=()):
         """Move the playhead onto `target` and call done(landed, problem).

@@ -13,6 +13,7 @@ import math
 import os
 import socket
 import sys
+import threading
 import time
 import types
 import unittest
@@ -77,46 +78,179 @@ class FakeParameter(object):
 
 
 class CommandServerTests(unittest.TestCase):
-    """The transport, over a real socket."""
+    """The transport, over real sockets, with the test calling the tick."""
 
     def setUp(self):
+        self.started = []
+        self.held = set()
+        self.waiting = []
         self.server = mcp.CommandServer(
-            ("127.0.0.1", 0), lambda c: {"echo": c}, lambda message: None)
-        self.client = socket.create_connection(self.server.server_address, timeout=5)
-        self.replies = self.client.makefile("rb")
-        self.addCleanup(self.server.stop)
-        self.addCleanup(self.client.close)
-        self.addCleanup(self.replies.close)
+            ("127.0.0.1", 0), self.start, lambda command: command["type"] not in self.held)
+        self.addCleanup(self.server.close)
 
-    def reply(self):
-        return json.loads(self.replies.readline())
+    def start(self, command, reply):
+        self.started.append(command["type"])
+        if command["type"] == "slow":
+            self.waiting.append(reply)
+        else:
+            reply({"echo": command["type"], "value": command.get("value")})
 
-    def test_answers_each_line_in_order(self):
-        self.client.sendall(b'{"type":"a"}\n\n{"type":"b"}\n')
-        self.assertEqual(self.reply(), {"echo": {"type": "a"}})
-        self.assertEqual(self.reply(), {"echo": {"type": "b"}})
+    def connect(self):
+        return _Client(self, self.server.address)
+
+    def tick(self, count=1):
+        for _ in range(count):
+            time.sleep(0.01)  # let the loopback deliver
+            self.server.poll()
+
+    def test_answers_in_order_within_one_tick(self):
+        client = self.connect()
+        client.write(b'{"type":"a","id":1}\n\n{"type":"b","id":2}\n')
+        self.tick()
+        self.assertEqual([client.read()["id"], client.read()["id"]], [1, 2])
 
     def test_reassembles_a_command_split_inside_a_character(self):
-        data = json.dumps({"name": "Fl\u00f6te"}, ensure_ascii=False).encode("utf-8") + b"\n"
+        client = self.connect()
+        data = '{"type":"a","value":"Fl\u00f6te"}\n'.encode("utf-8")
         cut = data.index(b"\xc3") + 1
-        self.client.sendall(data[:cut])
-        time.sleep(0.05)
-        self.client.sendall(data[cut:])
-        self.assertEqual(self.reply(), {"echo": {"name": "Fl\u00f6te"}})
+        client.write(data[:cut])
+        self.tick()
+        self.assertEqual(self.started, [])
+        client.write(data[cut:])
+        self.tick()
+        self.assertEqual(client.read()["value"], "Fl\u00f6te")
 
     def test_malformed_input_is_reported_and_the_connection_survives(self):
-        self.client.sendall(b'{"type": oops}\n{"type":"b"}\n')
-        self.assertEqual(self.reply()["status"], "error")
-        self.assertEqual(self.reply(), {"echo": {"type": "b"}})
+        client = self.connect()
+        client.write(b'{"type": oops}\n[1]\n{"type":"b"}\n')
+        self.tick()
+        self.assertEqual(client.read()["status"], "error")
+        self.assertEqual(client.read()["status"], "error")
+        self.assertEqual(client.read()["echo"], "b")
 
-    def test_stopping_closes_open_connections_and_frees_the_port(self):
-        self.client.sendall(b'{"type":"a"}\n')
-        self.reply()
-        address = self.server.server_address
-        self.server.stop()
-        self.assertEqual(self.replies.readline(), b"")
-        again = mcp.CommandServer(address, lambda c: c, lambda message: None)
-        again.stop()
+    def test_a_command_whose_client_gave_up_is_never_started(self):
+        client = self.connect()
+        client.write(b'{"type":"a"}\n')
+        client.close()
+        self.tick(2)
+        self.assertEqual(self.started, [])
+
+    def test_a_slow_command_only_holds_up_its_own_connection(self):
+        slow, quick = self.connect(), self.connect()
+        slow.write(b'{"type":"slow","id":1}\n{"type":"next","id":2}\n')
+        quick.write(b'{"type":"quick"}\n')
+        self.tick(2)
+        self.assertEqual(quick.read()["echo"], "quick")
+        self.assertNotIn("next", self.started)
+        self.waiting.pop()({"echo": "slow"})
+        self.tick()
+        self.assertEqual([slow.read()["id"], slow.read()["id"]], [1, 2])
+
+    def test_a_held_command_starts_once_it_is_allowed(self):
+        client = self.connect()
+        self.held.add("edit")
+        client.write(b'{"type":"edit"}\n')
+        self.tick(2)
+        self.assertEqual(self.started, [])
+        self.held.clear()
+        self.tick()
+        self.assertEqual(client.read()["echo"], "edit")
+
+    def test_large_messages_pass_both_ways(self):
+        client = self.connect()
+        size = 6000000
+        payload = json.dumps({"type": "a", "value": "x" * size}).encode() + b"\n"
+        writer = threading.Thread(target=client.write, args=(payload,))
+        received = []
+        reader = threading.Thread(target=lambda: received.append(client.read()))
+        writer.start()
+        reader.start()
+        for _ in range(500):
+            self.tick()
+            if received:
+                break
+        writer.join(5)
+        reader.join(5)
+        self.assertEqual(len(received[0]["value"]), size)
+
+    def test_a_nested_tick_does_nothing(self):
+        client = self.connect()
+        self.server._start = lambda command, reply: (self.server.poll(), reply({"echo": "a"}))
+        client.write(b'{"type":"a"}\n')
+        self.tick()
+        self.assertEqual(client.read()["echo"], "a")
+
+    def test_closing_ends_connections_and_frees_the_port(self):
+        client = self.connect()
+        self.tick()
+        self.server.close()
+        self.assertEqual(client.readline(), b"")
+        mcp.CommandServer(self.server.address, self.start).close()
+
+    def test_replies_json_cannot_carry_are_still_sent(self):
+        line = mcp._encode({"level": float("nan"), "all": [float("inf"), 1.5], "odd": {1}})
+        reply = json.loads(line)
+        self.assertEqual((reply["level"], reply["all"]), (None, [None, 1.5]))
+
+
+class _Client(object):
+    def __init__(self, case, address):
+        self.sock = socket.create_connection(address, timeout=5)
+        self.replies = self.sock.makefile("rb")
+        self.write = self.sock.sendall
+        self.readline = self.replies.readline
+        case.addCleanup(self.close)
+
+    def read(self):
+        return json.loads(self.readline())
+
+    def close(self):
+        self.replies.close()
+        self.sock.close()
+
+
+class JobTests(unittest.TestCase):
+    """Commands that take several ticks, started as the transport starts them."""
+
+    def setUp(self):
+        self.live = a_set()
+        self.live.song.clip_trigger_quantization = 4
+        self.script = self.live.script
+        self.script._handlers = self.script._build_handlers()
+
+    def start(self, command_type, **params):
+        replies = []
+        self.script._start_command({"type": command_type, "params": params}, replies.append)
+        return replies
+
+    def test_edits_wait_for_a_multi_tick_edit_and_reads_do_not(self):
+        replies = self.start("create_locator", time=8.0, name="A")
+        self.assertFalse(self.script._may_start({"type": "create_locator"}))
+        self.assertFalse(self.script._may_start({"type": "set_tempo"}))
+        self.assertTrue(self.script._may_start({"type": "get_locators"}))
+        for _ in range(20):
+            self.live.tick()
+        self.assertEqual(replies[0]["result"]["name"], "A")
+        self.assertTrue(self.script._may_start({"type": "create_locator"}))
+
+    def test_a_step_that_raises_restores_the_transport_and_answers(self):
+        self.live.song.add_cue(8.0)
+
+        def refuse():
+            raise RuntimeError("Live said no")
+
+        self.live.song.set_or_delete_cue = refuse
+        replies = self.start("delete_locator", index=0)
+        for _ in range(20):
+            self.live.tick()
+        self.assertEqual(replies, [{"status": "error", "message": "Live said no"}])
+        self.assertEqual(self.live.song.clip_trigger_quantization, 4)
+        self.assertTrue(self.script._may_start({"type": "set_tempo"}))
+
+    def test_unknown_commands_and_nested_batches_are_refused(self):
+        self.assertEqual(self.start("no_such_command")[0]["status"], "error")
+        nested = self.start("batch", commands=[{"type": "batch", "params": {}}])
+        self.assertEqual(nested[0]["result"]["failed"], 1)
 
 
 class EnumMappingTests(unittest.TestCase):
@@ -805,7 +939,7 @@ class LiveSetScript(object):
         self.script._song_ref = self.song
         self.script.log_message = lambda message: None
         self.pending = []
-        self.script._defer = lambda ticks, fn: self.pending.append(fn)
+        self.script._schedule = lambda ticks, fn: self.pending.append(fn)
         # Each tick is a tenth of a second, as Live's display tick roughly is.
         self.clock = 0.0
         self.script._now = lambda: self.clock
@@ -1431,7 +1565,7 @@ class TrackNameGuardTests(unittest.TestCase):
         live = a_set()
         live.script._handlers = {}
         live.script.application = lambda: None
-        self.assertTrue(live.script._get_script_info()["features"]["track_name_guard"])
+        self.assertTrue(live.get_script_info({})["features"]["track_name_guard"])
 
     def test_a_guard_without_an_index_is_refused_rather_than_widened(self):
         live = a_set()
