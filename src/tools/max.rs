@@ -33,7 +33,9 @@ pub fn tools() -> Vec<ToolDef> {
             DEVICES,
             "List the running Hyperion devices: the Max for Live devices empedokles can build patches in. \
              Each has a track, a kind (audio_effect, instrument or midi_effect) and a port. To start one, \
-             load it from \"user_library/Hyperion\" with `load_device`.",
+             load it from \"user_library/Hyperion\" with `load_device`. When the user opens the Max editor, \
+             the device restarts empty, and the copy holding the patch is listed as `detached`: save that \
+             with `max_export`, passing its port as `device`, then `max_import` it into the new one.",
         )
         .read_only(),
 

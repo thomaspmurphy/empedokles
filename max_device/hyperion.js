@@ -13,6 +13,7 @@ let root = this.patcher;
 while (root.parentpatcher) root = root.parentpatcher;
 
 let listeningOn = 0;
+let identity = {};
 const incoming = {};
 // [flonum] and [number] both report the class "number", so what was asked for
 // is remembered here.
@@ -391,12 +392,18 @@ function retype(p, o, text, failed) {
 const commands = {
   get_info() {
     const device = new LiveAPI(null, "this_device");
-    const track = new LiveAPI(null, "this_device canonical_parent");
+    // Opening the Max editor starts a second copy of the device from its file.
+    // This one keeps running with its patch, but Live no longer knows it.
+    const detached = !Number(device.id);
+    if (!detached) {
+      const track = new LiveAPI(null, "this_device canonical_parent");
+      identity = { track: String(track.get("name")), kind: KINDS[Number(device.get("type"))] || "unknown" };
+    }
     return {
       hyperion: VERSION,
       port: listeningOn,
-      track: String(track.get("name")),
-      kind: KINDS[Number(device.get("type"))] || "unknown",
+      ...identity,
+      detached,
       objects: boxes(root).length,
       max_version: String(max.version),
     };

@@ -19,7 +19,8 @@ async fn device(track: &'static str) -> u16 {
             let request: Value = serde_json::from_str(&line).unwrap();
             let reply = match request["type"].as_str().unwrap() {
                 "get_info" => json!({ "status": "success", "result":
-                    { "hyperion": "1.0.0", "track": track, "kind": "audio_effect" } }),
+                    { "hyperion": "1.0.0", "track": track, "kind": "audio_effect",
+                      "detached": track.starts_with("Old") } }),
                 "hang_up" => continue,
                 "edit_patch" => json!({ "status": "error", "message": "there is no object with the id \"x\"" }),
                 other => json!({ "status": "success", "result": { "ran": other, "params": request["params"] } }),
@@ -55,6 +56,18 @@ async fn several_devices_have_to_be_told_apart() {
     assert_eq!(client.device(Some("Bass")).await.unwrap()["port"], bass);
     assert_eq!(client.device(Some(&pad.to_string())).await.unwrap()["port"], pad);
     assert!(client.device(Some("Lead")).await.unwrap_err().to_string().contains("Lead"));
+}
+
+#[tokio::test]
+async fn a_detached_copy_is_used_only_by_port() {
+    let (old, new) = (device("Old pad").await, device("Pad").await);
+    let client = MaxClient::with_ports(vec![old, new]);
+    assert_eq!(client.device(None).await.unwrap()["port"], new);
+    assert!(client.device(Some("Old pad")).await.unwrap_err().to_string().contains("detached"));
+    assert_eq!(client.device(Some(&old.to_string())).await.unwrap()["port"], old);
+
+    let alone = MaxClient::with_ports(vec![old]);
+    assert!(alone.device(None).await.unwrap_err().to_string().contains("pass `device`"));
 }
 
 #[tokio::test]

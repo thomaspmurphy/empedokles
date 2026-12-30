@@ -76,6 +76,8 @@ a normal device without Hyperion in it.
 
 - The patch is lost when the set closes, so export it. `max_import` opens an
   exported device again.
+- To watch a patch being built, open the Max editor first. Opening it later starts
+  the device again empty, so export the patch and import it back.
 - Dials and menus become Live parameters once the device is exported.
 - Files a patch loads, such as samples and scripts, are not exported with it.
 

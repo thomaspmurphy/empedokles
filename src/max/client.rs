@@ -61,18 +61,23 @@ impl MaxClient {
         }
         let listed = devices
             .iter()
-            .map(|d| format!("\"{}\" (port {}, {})", text(d, "track"), d["port"], text(d, "kind")))
+            .map(|d| {
+                let detached = if d["detached"] == true { ", detached" } else { "" };
+                format!("\"{}\" (port {}, {}{detached})", text(d, "track"), d["port"], text(d, "kind"))
+            })
             .collect::<Vec<_>>()
             .join(", ");
         let mut matching = devices.into_iter().filter(|d| {
-            wanted.is_none_or(|w| text(d, "track") == w || d["port"].as_u64() == w.parse().ok())
+            // A copy Live has let go of is reached only by its port.
+            let attached = d["detached"] != true;
+            wanted.map_or(attached, |w| (attached && text(d, "track") == w) || d["port"].as_u64() == w.parse().ok())
         });
         match (matching.next(), matching.next()) {
             (Some(device), None) => Ok(device),
-            (None, _) => Err(Error::Live(format!(
-                "no Hyperion device on \"{}\"; running: {listed}",
-                wanted.unwrap_or_default()
-            ))),
+            (None, _) => Err(Error::Live(match wanted {
+                Some(wanted) => format!("no Hyperion device on \"{wanted}\"; running: {listed}"),
+                None => format!("only detached Hyperion devices are running, so pass `device` with a port: {listed}"),
+            })),
             (Some(_), Some(_)) => Err(Error::Live(format!(
                 "several Hyperion devices are running, so pass `device` with a track name or port: {listed}"
             ))),
