@@ -36,7 +36,7 @@ enum Command {
         user_library: Option<PathBuf>,
     },
 
-    /// Install only the bundled Remote Script into Ableton's User Library.
+    /// Install only the Remote Script and the Hyperion devices into Ableton's User Library.
     Install {
         /// Path to the User Library, if it cannot be found automatically.
         #[arg(long)]
@@ -174,6 +174,20 @@ async fn doctor(tools: Arc<ToolRegistry>) -> Result<()> {
         }
     }
 
+    let max_devices = empedokles::max::client::MaxClient::default().devices().await;
+    if max_devices.is_empty() {
+        println!("  Hyperion:       no device running (needed only for the max_ tools)");
+    }
+    for device in max_devices {
+        println!(
+            "  Hyperion:       {} on track {}, port {} (this binary bundles {})",
+            device["hyperion"].as_str().unwrap_or("unknown"),
+            device["track"],
+            device["port"],
+            empedokles::max::adapter_version()
+        );
+    }
+
     live.disconnect().await;
     Ok(())
 }
@@ -227,6 +241,8 @@ fn install_script(user_library: Option<&Path>) -> Result<()> {
         None => println!("Installed Remote Script {}.", empedokles::REMOTE_SCRIPT_VERSION),
     }
     println!("  {}", installed.path.display());
+    println!("Installed the Hyperion devices {}.", empedokles::max::adapter_version());
+    println!("  {}", installed.max_devices.display());
     Ok(())
 }
 

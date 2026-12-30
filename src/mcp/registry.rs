@@ -25,6 +25,12 @@ pub enum ArgTy {
     Points,
     /// Array of `{tool, arguments}` steps for the `batch` tool.
     Steps,
+    /// Array of Max objects to create.
+    MaxObjects,
+    /// Array of `[from, outlet, to, inlet]` patch cords.
+    MaxConnections,
+    /// Array of `{id, ...fields to change}` edits to Max objects.
+    MaxChanges,
     /// Array of integers.
     IntList,
     /// Array of strings.
@@ -105,6 +111,20 @@ impl ArgDef {
                 },
                 "description": "Breakpoints as [time_in_beats, value] pairs, in ascending time order."
             }),
+            ArgTy::MaxObjects => max_objects(&["id", "text"]),
+            ArgTy::MaxChanges => max_objects(&["id"]),
+            ArgTy::MaxConnections => json!({
+                "type": "array",
+                "items": {
+                    "type": "array",
+                    "prefixItems": [
+                        { "type": "string" }, { "type": "integer", "minimum": 0 },
+                        { "type": "string" }, { "type": "integer", "minimum": 0 }
+                    ],
+                    "minItems": 4,
+                    "maxItems": 4
+                }
+            }),
             ArgTy::Steps => json!({
                 "type": "array",
                 "items": {
@@ -128,6 +148,46 @@ impl ArgDef {
         }
         schema
     }
+}
+
+fn max_objects(required: &[&str]) -> Value {
+    let mut properties = json!({
+        "id": { "type": "string", "description": "Your name for the object, used in connections." },
+        "text": { "type": "string",
+                  "description": "What you would type into an empty box: \"cycle~ 440\", \"* 0.5\", \
+                                  \"live.dial\", \"message 1, 0 500\", \"comment Left channel\". \
+                                  Write a float as `1.`, since `* 1` works in whole numbers." },
+        "x": { "type": "number" },
+        "y": { "type": "number" },
+        "width": { "type": "number" },
+        "height": { "type": "number" },
+        "attributes": { "type": "object",
+                        "description": "Box attributes by name, e.g. {\"presentation\": 1, \
+                                        \"presentation_rect\": [8, 8, 44, 48]}." },
+        "parameter": { "type": "object",
+                       "description": "For live.* controls, the Live parameter: longname, shortname, \
+                                       range ([min, max], or a list of names for a menu), initial, \
+                                       unitstyle (0 int, 1 float, 2 time, 3 Hz, 4 dB, 5 %, 6 pan, \
+                                       7 semitones, 8 MIDI note, 9 custom, 10 native), exponent, steps." }
+    });
+    // Only new objects can carry contents.
+    if required.contains(&"text") {
+        properties["patch"] = json!({
+            "type": "object",
+            "description": "Contents of a subpatcher (`p name`) or `gen~`, as {objects, connections} in this \
+                            same shape. A subpatcher needs inlet and outlet objects; a gen~ needs `in 1` and \
+                            `out 1`."
+        });
+    }
+    json!({
+        "type": "array",
+        "items": {
+            "type": "object",
+            "required": required,
+            "additionalProperties": false,
+            "properties": properties
+        }
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -223,6 +283,13 @@ impl ToolDef {
         self.arg(name, d, ArgTy::Steps, true)
     }
 
+    pub fn any(self, name: &'static str, d: impl Into<String>) -> Self {
+        self.arg(name, d, ArgTy::Any, true)
+    }
+    pub fn max_objects(self, name: &'static str, d: impl Into<String>) -> Self {
+        self.arg(name, d, ArgTy::MaxObjects, true)
+    }
+
     pub fn opt_int(self, name: &'static str, d: impl Into<String>) -> Self {
         self.arg(name, d, ArgTy::Int, false)
     }
@@ -246,6 +313,13 @@ impl ToolDef {
     }
     pub fn opt_str_list(self, name: &'static str, d: impl Into<String>) -> Self {
         self.arg(name, d, ArgTy::StrList, false)
+    }
+
+    pub fn opt_max_connections(self, name: &'static str, d: impl Into<String>) -> Self {
+        self.arg(name, d, ArgTy::MaxConnections, false)
+    }
+    pub fn opt_max_changes(self, name: &'static str, d: impl Into<String>) -> Self {
+        self.arg(name, d, ArgTy::MaxChanges, false)
     }
 
     /// Give the argument just added a default value (which also makes it optional).
@@ -375,6 +449,9 @@ fn coerce(arg: &ArgDef, value: &Value) -> Result<Value, String> {
         | ArgTy::NoteEdits
         | ArgTy::Points
         | ArgTy::Steps
+        | ArgTy::MaxObjects
+        | ArgTy::MaxConnections
+        | ArgTy::MaxChanges
         | ArgTy::IntList
         | ArgTy::StrList => {
             match value {

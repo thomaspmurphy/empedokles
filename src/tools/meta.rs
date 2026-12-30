@@ -15,7 +15,8 @@ pub fn tools() -> Vec<ToolDef> {
         ToolDef::new(
             "install_remote_script",
             "__local_install_remote_script",
-            "Install or update the Empedokles control surface in Ableton's User Library. Use \
+            "Install or update the Empedokles control surface and the Hyperion Max for Live \
+             devices in Ableton's User Library. Use \
              it when Live cannot be reached because the control surface was never installed, \
              or when a tool says the running one is too old. Afterwards the user must restart \
              Live, so make sure their set is saved first.",

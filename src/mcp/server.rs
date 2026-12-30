@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 
 use crate::error::Error;
 use crate::live::LiveClient;
+use crate::max::client::MaxClient;
 use crate::mcp::registry::{ToolDef, ToolRegistry};
 
 /// How the model is told to drive Live. Kept short, long preambles crowd out
@@ -30,6 +31,8 @@ in the track's timeline. Pass `view: \"arrangement\"` on clip tools to target th
 change the list, then call `replace_clip_notes`.
 - Prefer `batch` for multi-step edits: it runs the whole sequence in a single \
 pass on Live's main thread, which is both far faster and atomic from the user's view.
+- The `max_` tools build Max for Live devices inside a running Hyperion device, \
+and `max_export` saves the result as a device of its own.
 
 Start with `get_session_info` to see what you are working with.";
 
@@ -121,12 +124,19 @@ fn is_local(command: &str) -> bool {
 
 pub struct AbletonServer {
     live: Arc<LiveClient>,
+    max: MaxClient,
     tools: Arc<ToolRegistry>,
 }
 
 impl AbletonServer {
     pub fn new(live: Arc<LiveClient>, tools: Arc<ToolRegistry>) -> Self {
-        Self { live, tools }
+        Self { live, max: MaxClient::default(), tools }
+    }
+
+    /// Look for Hyperion devices on other ports than the usual ones.
+    pub fn with_max(mut self, max: MaxClient) -> Self {
+        self.max = max;
+        self
     }
 
     /// Translate `{tool, arguments}` steps into the `{type, params}` pairs the
@@ -302,6 +312,66 @@ impl AbletonServer {
         Ok(report)
     }
 
+    /// Run a tool that works on a Max patch, through a Hyperion device.
+    async fn run_max(&self, tool: &ToolDef, params: &Value) -> Result<Value, Error> {
+        use crate::max::{Kind, amxd, export, reference};
+        use crate::tools::max as tools;
+
+        let text = |key: &str| params.get(key).and_then(Value::as_str);
+        let bad = |reason: String| Error::BadArguments { tool: tool.name.to_string(), reason };
+
+        match tool.command {
+            tools::DEVICES => return Ok(json!({ "devices": self.max.devices().await })),
+            tools::REFERENCE => {
+                let (name, query) = (text("name").map(str::to_string), text("query").map(str::to_string));
+                // The first call reads a thousand files.
+                return tokio::task::spawn_blocking(move || reference::lookup(name.as_deref(), query.as_deref()))
+                    .await
+                    .map_err(|e| Error::Protocol(format!("the reference lookup panicked: {e}")))?
+                    .map_err(Error::Live);
+            }
+            _ => {}
+        }
+
+        let device = self.max.device(text("device")).await?;
+        let kind = device["kind"].as_str().and_then(Kind::from_name);
+        match tool.command {
+            tools::EXPORT => {
+                let kind = kind.ok_or_else(|| Error::Live("the Hyperion device did not say what kind it is".into()))?;
+                let library = crate::install::locate_user_library()
+                    .ok_or_else(|| Error::Live("could not find Ableton's User Library".into()))?;
+                let patch = self.max.send(&device, "get_patch", &json!({ "attributes": true })).await?;
+                let overwrite = params["overwrite"] == true;
+                let path = export(&library, kind, text("name").unwrap_or_default(), overwrite, &patch)
+                    .map_err(bad)?;
+                Ok(json!({ "saved": path, "kind": kind.name() }))
+            }
+            tools::IMPORT => {
+                let path = expand_home(text("path").unwrap_or_default());
+                let bytes = std::fs::read(&path).map_err(|e| bad(format!("could not read {path}: {e}")))?;
+                let (file_kind, patch) = amxd::read(&bytes).map_err(bad)?;
+                if kind != Some(file_kind) {
+                    return Err(bad(format!(
+                        "{path} is an {} device, so it needs a running \"{}\"",
+                        file_kind.name().replace('_', " "),
+                        crate::max::device_name(file_kind)
+                    )));
+                }
+                self.max.send(&device, "load_patch", &patch).await
+            }
+            command => {
+                let command = match command {
+                    tools::READ => "get_patch",
+                    tools::BUILD => "build_patch",
+                    tools::EDIT => "edit_patch",
+                    tools::SEND => "send_message",
+                    other => return Err(Error::UnknownTool(other.to_string())),
+                };
+                self.max.send(&device, command, params).await
+            }
+        }
+    }
+
     async fn run_tool(&self, tool: &ToolDef, args: Option<&Map<String, Value>>) -> CallToolResult {
         let mut params = match tool.build_params(args) {
             Ok(params) => params,
@@ -335,12 +405,21 @@ impl AbletonServer {
             let library = params.get("user_library").and_then(Value::as_str).map(expand_home);
             return match crate::install::install(library.as_deref().map(Path::new)) {
                 Ok(installed) => CallToolResult::success(vec![ContentBlock::text(format!(
-                    "Installed Remote Script {} at {}.\n\n{}\n\nThe user has to do these steps.",
+                    "Installed Remote Script {} at {}, and the Hyperion devices at {}.\n\n{}\n\nThe user \
+                     has to do these steps. The Hyperion devices need no restart.",
                     crate::REMOTE_SCRIPT_VERSION,
                     installed.path.display(),
+                    installed.max_devices.display(),
                     crate::install::NEXT_STEPS,
                 ))]),
                 Err(e) => tool_error(Error::Live(format!("{e:#}"))),
+            };
+        }
+
+        if tool.group == "max" {
+            return match self.run_max(tool, &params).await {
+                Ok(result) => tool_result(&result),
+                Err(e) => tool_error(e),
             };
         }
 
@@ -398,13 +477,7 @@ impl AbletonServer {
         }
 
         match self.live.send(tool.command, params).await {
-            Ok(result) => {
-                let mut reply = CallToolResult::success(vec![ContentBlock::text(render(&result))]);
-                if has_failures(&result) {
-                    reply.is_error = Some(true);
-                }
-                reply
-            }
+            Ok(result) => tool_result(&result),
             Err(e) => tool_error(e),
         }
     }
@@ -429,6 +502,14 @@ fn expand_home(path: &str) -> String {
         (Some(rest), Some(home)) => home.join(rest).to_string_lossy().into_owned(),
         _ => path.to_string(),
     }
+}
+
+fn tool_result(result: &Value) -> CallToolResult {
+    let mut reply = CallToolResult::success(vec![ContentBlock::text(render(result))]);
+    if has_failures(result) {
+        reply.is_error = Some(true);
+    }
+    reply
 }
 
 /// Tool-level failures are reported as results, not JSON-RPC errors: the model
