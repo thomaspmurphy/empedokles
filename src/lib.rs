@@ -11,6 +11,7 @@ pub mod error;
 pub mod install;
 pub mod live;
 pub mod lom;
+pub mod max;
 pub mod mcp;
 pub mod setup;
 pub mod tools;

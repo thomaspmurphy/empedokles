@@ -23,6 +23,8 @@ Now, in Ableton Live:
 pub struct Installed {
     pub path: PathBuf,
     pub replaced_version: Option<String>,
+    /// The folder holding the Hyperion devices.
+    pub max_devices: PathBuf,
 }
 
 /// Write the bundled Remote Script into Live's User Library.
@@ -49,9 +51,12 @@ pub fn install(explicit_user_library: Option<&Path>) -> Result<Installed> {
     std::fs::write(&path, crate::REMOTE_SCRIPT)
         .with_context(|| format!("could not write {}", path.display()))?;
 
+    let max_devices = crate::max::install(&user_library)?;
+
     Ok(Installed {
         path,
         replaced_version,
+        max_devices,
     })
 }
 

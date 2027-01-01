@@ -7,7 +7,7 @@ license = "MIT"
 repository = "https://github.com/thomaspmurphy/empedokles"
 keywords = ["mcp", "ableton", "midi", "music", "daw"]
 categories = ["command-line-utilities", "multimedia::audio"]
-include = ["/src", "/remote_script/Empedokles/__init__.py", "/resources", "/README.md", "/LICENSE"]
+include = ["/src", "/remote_script/Empedokles/__init__.py", "/max_device", "/resources", "/README.md", "/LICENSE"]
 
 [[bin]]
 name = "empedokles"

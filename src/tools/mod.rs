@@ -9,6 +9,7 @@ mod arrangement;
 mod browser;
 mod clip;
 mod device;
+pub mod max;
 mod meta;
 mod note;
 mod scene;
@@ -98,6 +99,7 @@ pub fn all() -> Vec<ToolDef> {
         .chain(tagged("browser", browser::tools()))
         .chain(tagged("arrangement", arrangement::tools()))
         .chain(tagged("analysis", analysis::tools()))
+        .chain(tagged("max", max::tools()))
         .collect()
 }
 
@@ -113,6 +115,7 @@ pub const GROUPS: &[&str] = &[
     "browser",
     "arrangement",
     "analysis",
+    "max",
 ];
 
 /// Filter [`all`] down to a comma-separated set of groups. `meta` is always

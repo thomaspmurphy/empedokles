@@ -43,7 +43,7 @@ and Output at `None`. `empedokles doctor` checks the connection.
 
 ## What it does
 
-It has 99 tools; `empedokles tools` lists them. Besides the basics (tracks,
+It has 107 tools; `empedokles tools` lists them. Besides the basics (tracks,
 clips, notes, devices, mixing, routing), it can:
 
 - **Automate:** write, read and clear clip envelopes, and carry them into the
@@ -55,6 +55,7 @@ clips, notes, devices, mixing, routing), it can:
 - **Listen:** meter every track over time, find what enters or drops out at a
   beat, and tune a sample to the set's key.
 - **Batch:** make many edits in one step.
+- **Build Max for Live devices:** patch, test and save new devices from inside Live.
 
 [ableton-mcp](https://github.com/ahujasid/ableton-mcp) is the best-known server
 for Live and covers the same basics. As of November 2026 it lacks the list above,
@@ -64,6 +65,24 @@ block kinds of command by policy. The two can run side by side.
 Tracks are addressed by index, which shifts when someone inserts a track. Pass
 `expect_track_name` and a call fails, before changing anything, if a different
 track is there now.
+
+## Building Max for Live devices
+
+This needs Max for Live and Live 12.2 or newer. Setup puts three Hyperion devices
+in the User Library's `Hyperion` folder: an audio effect, an instrument and a
+MIDI effect. Load one on a track, or ask your client to, and the `max_` tools can
+build a patch inside it, listen to what it does, and save it with `max_export` as
+a normal device without Hyperion in it.
+
+- The patch is lost when the set closes, so export it. `max_import` opens an
+  exported device again.
+- To watch a patch being built, open the Max editor first. Opening it later starts
+  the device again empty, so export the patch and import it back.
+- Dials and menus become Live parameters once the device is exported.
+- Files a patch loads, such as samples and scripts, are not exported with it.
+
+The idea of driving Max from inside a patch comes from Julien Bayle's
+[max-mcp-server](https://github.com/gluon/max-mcp-server).
 
 ## Limitations
 
@@ -86,6 +105,7 @@ Set these in the client's `env` block.
 | `EMPEDOKLES_POOL_SIZE` | `4` | Concurrent connections to Live, 1 to 16 |
 | `EMPEDOKLES_BROWSER_CACHE_SECS` | `120` | How long browser listings are cached |
 | `ABLETON_HOST`, `ABLETON_PORT` | `127.0.0.1`, `9878` | Where the control surface listens |
+| `EMPEDOKLES_MAX_REFPAGES` | found in Live | Max's `refpages` folder, for `max_object_reference` |
 | `RUST_LOG` | `empedokles=info` | Logging, on stderr |
 
 </details>
@@ -101,7 +121,9 @@ cargo clippy --all-targets
 
 A tool is a row in `src/tools/*.rs` plus a handler in
 `remote_script/Empedokles/__init__.py`. `tests/remote_script.rs` fails if you
-add only one, or if the two disagree on the script version.
+add only one, or if the two disagree on the script version. The `max_` tools use
+`max_device/hyperion.js` instead, checked by `tests/max.rs`. Try changes to
+`src/max/amxd.rs` in an empty set: Live crashes on a malformed device.
 
 To release, set the version in `Cargo.toml` and push a matching `v*` tag.
 
