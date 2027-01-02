@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "empedokles",
   "display_name": "Empedokles for Ableton Live",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Read and edit a running Ableton Live set: tracks, clips, notes, devices, automation, arrangement.",
   "long_description": "Needs the Empedokles control surface in Live. Ask Claude to install it, then restart Live and choose Empedokles in Settings > Tempo & MIDI.",
   "author": {

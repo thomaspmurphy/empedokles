@@ -7,12 +7,12 @@
     "url": "https://github.com/thomaspmurphy/empedokles",
     "source": "github"
   },
-  "version": "0.1.1",
+  "version": "0.2.0",
   "packages": [
     {
       "registryType": "cargo",
       "identifier": "empedokles",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "transport": {
         "type": "stdio"
       }
@@ -20,7 +20,7 @@
     {
       "registryType": "mcpb",
       "identifier": "https://github.com/thomaspmurphy/empedokles/releases/download/v0.1.0/empedokles.mcpb",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "transport": {
         "type": "stdio"
       }
